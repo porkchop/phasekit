@@ -182,6 +182,42 @@ Semantics, relative to a standard run:
 - **The verify gate itself is unchanged and mandatory.** Promote gate,
   secret-lint, and scope containment all stay on.
 
+## Maintenance execution mode (v0.30.0)
+
+`PHASEKIT_ITERATION_MODE=maintenance` is the debt-paydown loop (audit B2,
+foundry-meta `designs/DESIGN-phasekit-landing-rules-and-tiers.md` §2.3): a
+test diet by measured duration, lint-baseline paydown (`artifacts/lint-baseline.json`,
+see `docs/QUALITY_GATES.md` "Landing rules"), ledger settlement, LEARNINGS
+curation, a contract or gate-script refresh. Until v0.30.0 every one of these
+entered as a product iteration with a change request and criteria, and counted
+as product work in every measurement. The supervisor files it (`iteration-mode.json`
+`{"mode": "maintenance"}` and the planned paths); phasekit executes it.
+
+Semantics, relative to a standard run:
+
+- **No criteria, no change request.** The prompt is prefixed at runtime with
+  the maintenance overrides (`compose_maintenance_prompt`, beside the light
+  ones): the intake names planned paths and a purpose, the lint baseline is the
+  work list, behaviour never changes, and the session ends by writing
+  `artifacts/project-complete.json`, which the loop stamps `kind: maintenance`
+  so a supervisor's flow report counts it apart from product iterations.
+- **Bounded paths.** A landing that ADDS a file under a code root (`src/ app/
+  server/ packages/ orchestrator/ worker/`) is refused through
+  `phase-verify-failed.json` (label `maintenance-scope`); edits and deletions
+  there pass, and so do new tests, fixtures, docs, artifacts, contracts and
+  gate scripts. A split that needs a new module is a product iteration's
+  work: the session writes `phase-blocked.json` saying so.
+- **The full tier at every landing.** The mode edits tests, so
+  `verify_memo_tier` answers `full` for every landing and the gate is told
+  `PHASEKIT_TIER=full`; `phasekit verify --tier fast` is refused as at a
+  completion.
+- **Standard caps** (`MAX_ITERATIONS` 50, breaker 3), standard model, no
+  default-model review pass; a `phase-blocked.json` stops the run as in
+  standard mode (no light-style escalation record).
+- **Eligibility requires a real verify gate,** exactly as light mode: a stub
+  gate downgrades the run to standard with one log line. An unknown mode word
+  also runs standard and says so once.
+
 ## The Stop hook, and its off switch (v0.8.0)
 
 `.claude/hooks/require-verdict.sh` blocks an autonomous session from ending

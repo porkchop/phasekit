@@ -55,7 +55,7 @@
       "read_by": ["scripts/run-until-done.sh", "scripts/container-setup.sh", ".claude/hooks/wrapup-nudge.sh"],
       "default": "standard",
       "container_forwarded": true,
-      "semantics": "standard | light. light is the reduced-ceremony loop for small triaged tasks (caps 2/2, no strategy-planner/red-team, escalate-not-grind); it silently downgrades to standard when the verify gate is absent or still the stub."
+      "semantics": "standard | light | maintenance (v0.30.0). light is the reduced-ceremony loop for small triaged tasks (caps 2/2, no strategy-planner/red-team, escalate-not-grind); it silently downgrades to standard when the verify gate is absent or still the stub. maintenance (audit B2, foundry-meta designs/DESIGN-phasekit-landing-rules-and-tiers.md §2.3) is the debt-paydown loop: no criteria and no change request (the intake names planned paths and a purpose), the prompt is the orientation plus a maintenance rules block composed at runtime (compose_maintenance_prompt), standard caps, the FULL verify tier at every landing (verify_memo_tier answers full and PHASEKIT_TIER=full reaches the gate), a landing that ADDS a file under a code root (src app server packages orchestrator worker; tests, fixtures, docs, artifacts exempt) is refused through phase-verify-failed.json (label `maintenance-scope`, commit_refusal), and the completion record is stamped `kind: maintenance` so a supervisor counts it apart from product iterations. The same stub-gate downgrade applies. Any other word runs standard and says so once."
     },
     {
       "name": "PHASEKIT_ITER_RETRY",
@@ -714,6 +714,22 @@
       "default": "unset",
       "container_forwarded": true,
       "semantics": "v0.19.0. A pinned `run`/`shell` never builds or retags the shared image per dispatch; it builds it once, from the engine's .devcontainer, only when the image does not exist. 1 skips even that existence check (the supervisor guarantees the image)."
+    },
+    {
+      "name": "PHASEKIT_CHANGED_PATHS",
+      "kind": "exported",
+      "read_by": ["scripts/run-until-done.sh", "templates/phasekit-verify.template.python-uv.sh"],
+      "default": "set by the loop for the gate's process only; empty when no iteration base is known and the tree is clean",
+      "container_forwarded": false,
+      "semantics": "v0.30.0 (audit B4, foundry-meta designs/DESIGN-phasekit-landing-rules-and-tiers.md §2.2). The session's changed paths, repository-relative, one per line, sorted and unique: tracked changes since the iteration base (the intake commit named by the Phasekit-Iteration trailer, else the iteration-mode.json run, else the recorded work base), plus what is staged or untracked when the gate runs (changed_paths_since_base). Set by run_verify_gate in the gate command's environment only (never exported to the model's turn, never forwarded into a container by a supervisor) so the project's gate can run the affected tests as its fast tier (`vitest related`, `pytest --testmon`, or a selection from this list; the python-uv template shows the idiom). A gate that ignores it runs its current tier: nothing breaks. A path's presence is a fact, never a verdict; the gate decides what to run."
+    },
+    {
+      "name": "PHASEKIT_TIER",
+      "kind": "exported",
+      "read_by": ["scripts/run-until-done.sh", "templates/phasekit-verify.template.python-uv.sh"],
+      "default": "set by the loop for the gate's process only: fast | full",
+      "container_forwarded": false,
+      "semantics": "v0.30.0 (audit B4). The tier the loop expects the gate to run, the verify memo's own answer (verify_memo_tier): full when artifacts/project-complete.json exists or the iteration runs in maintenance mode, fast otherwise. Told to the gate so a gate that reads it agrees with the memo instead of inferring the tier from the record's presence; a gate that ignores it keeps its own rule (the python-uv template honours it: PHASEKIT_TIER wins over the record's presence, --fast/--full win over both). Never a request to skip anything: full at completion is the doctrine, unchanged."
     }
   ],
   "artifacts": [
@@ -727,7 +743,7 @@
       "transient_signal": false,
       "hidden": false,
       "when": "Written by the Claude session at the end of a phase to approve it; the loop commits it (freshness-gated against the iteration-start marker). v0.14.5: an optional 'final_phase': true names it the project's last approval — the loop then records artifacts/project-complete.json itself (derived: summary + deferrals carried, provenance named) when the session has not written one, so 'approved but unrecorded' cannot survive a kill. Every 'deferrals' entry is committed with a stable 'key' (explicit, else the cited AC#n, else a slug of the item's first words — never a hash); an entry the loop cannot key (no key, no AC number, no ASCII words in the item) stays keyless with a WARN — it stays in its record as written but cannot enter the v0.18.0 deferral ledger. v0.14.7: an optional 'iteration' (the fleet convention: the string 'iteration-<N>' the supervisor's change request names) is carried into the project-complete.json the loop synthesizes from a final approval. v0.18.0: the loop STAMPS 'iteration' from the supervisor's artifacts/iteration-mode.json — written when absent, corrected when the record names another iteration (never in a standalone run, where the approval's own value stands).",
-      "keys": ["phase", "approved", "summary", "suggested_commit_message", "deferrals", "final_phase", "iteration", "base", "closes", "plan_paths", "ui_landing", "roadmap_open", "rules_touched"]
+      "keys": ["phase", "approved", "summary", "suggested_commit_message", "deferrals", "final_phase", "iteration", "base", "closes", "plan_paths", "ui_landing", "roadmap_open", "rules_touched", "aliases_added"]
     },
     {
       "name": "phase-update.json",
@@ -751,7 +767,7 @@
       "transient_signal": false,
       "hidden": false,
       "when": "Written by the session when every phase is approved and acceptance criteria are met; in light mode it must survive an adversarial final review to count. Its presence after the final commit is the loop's exit-0 signal.",
-      "keys": ["summary", "suggested_commit_message", "deferrals", "done", "phase", "phase_as_written", "final_phase", "iteration", "recorded_by", "ts", "base", "closes", "plan_paths", "ui_landing", "roadmap_open", "rules_touched"]
+      "keys": ["summary", "suggested_commit_message", "deferrals", "done", "phase", "phase_as_written", "final_phase", "iteration", "recorded_by", "ts", "base", "closes", "plan_paths", "ui_landing", "roadmap_open", "rules_touched", "aliases_added", "kind"]
     },
     {
       "name": "phase-blocked.json",
@@ -996,6 +1012,18 @@
       "hidden": false,
       "when": "Present once a v0.18.0 loop has landed an approval-class record. A supervisor may read `open` directly; the completion record's `deferrals` carry the same set.",
       "keys": ["schema", "note", "open", "closed"]
+    },
+    {
+      "name": "lint-baseline.json",
+      "path": "artifacts/lint-baseline.json",
+      "writers": ["scripts/run-until-done.sh", "scripts/phasekit-lint.py"],
+      "consumers": ["scripts/run-until-done.sh", "scripts/phasekit-lint.py", "supervisor"],
+      "lifecycle": "v0.30.0 (audit B1): the landing rules' baseline, per rule per file — `rules.no-provenance` and `rules.no-text-reads` map a path to its count of offending lines, `rules.sizes` maps a path (or `docs/PHASES.md#<section>`) to its measure when over the limit, `aliases` lists declared and detected compatibility aliases with their `until` iteration. Committed and tool-maintained: the FIRST verdict landing on a v0.30.0+ engine writes it over the whole tree and judges nothing (no retroactive refusal); every later verdict landing judges the paths it changes against it — a count that rose is a refusal (label `lint`, commit_refusal), equal or lower passes and rewrites that entry downward — and stages the file into the landing commit. `phasekit verify`, `phasekit check` and the wrap-up judge without writing. The project owns it (never hand-edited; a hand edit is a growth the next landing measures from). It is the test-diet's work list (maintenance mode).",
+      "verdict": false,
+      "transient_signal": false,
+      "hidden": false,
+      "when": "Present once a v0.30.0 loop has landed a verdict. A supervisor may read it to compose maintenance requests (foundry-meta designs/DESIGN-typed-work-items.md).",
+      "keys": ["schema", "note", "rules", "aliases"]
     },
     {
       "name": "iterations",
@@ -1737,6 +1765,15 @@
         "3": "`check` only: findings, one line each on stdout (`--json`: in `findings`) — a malformed or duplicate entry, an id lost since --base — see the acceptance-ledger convention",
         "4": "`init`/`migrate`: docs/acceptance.json already exists (never overwritten); `migrate`: no docs/SPEC.md, or no heading containing \"cceptance\" in it",
         "5": "could not complete, and never means 'clean' or 'findings': the --repo path is not a directory, a file could not be read or written, the ledger at --base is not a readable ledger shape"
+      },
+      "passthrough": null
+    },
+    "scripts/phasekit-lint.py": {
+      "codes": {
+        "0": "success: `check` found no new violation in the judged paths (with --update the baseline was written — the first run, over the whole tree, judging nothing — or the judged entries rewritten downward); `baseline` printed the tree's measure",
+        "2": "CLI usage error (argparse): no or an unknown subcommand, an unknown flag",
+        "3": "`check` only: findings, one `path:line: rule — detail` per offending line on stdout (`--json`: in `findings`), plus a count line per file whose count rose, a `sizes` line per measure over its limit that grew, an `alias-expires` line per alias past its `until`, and a line per malformed `aliases_added` declaration in a --record; nothing was written",
+        "5": "could not complete, and never means 'no findings': the --repo path is not a directory; artifacts/lint-baseline.json is not JSON or not a baseline object; a --record cannot be read or is not JSON; --paths cannot be read; an unexpected internal error (never a traceback exit 1)"
       },
       "passthrough": null
     },

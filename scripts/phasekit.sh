@@ -6,7 +6,13 @@
 #   phasekit bootstrap [profile]  enrich a greenfield project
 #   phasekit upgrade [flags...]   re-provision against the current scaffold
 #   phasekit check                detect file drift vs the recorded manifest; (v0.26.0) also
-#                                 checks the project rules register (exit 8 on findings)
+#                                 checks the project rules register, (v0.29.0) the acceptance
+#                                 ledger and (v0.30.0) the landing rules against their baseline
+#                                 (exit 8 on findings)
+#   phasekit lint check|baseline  (v0.30.0) the landing rules (no-provenance, no-text-reads,
+#                                 alias-expires, sizes) judged on growth only against
+#                                 artifacts/lint-baseline.json; `baseline` measures the tree
+#                                 (see scripts/phasekit-lint.py; the loop alone writes the file)
 #   phasekit check-version        is a newer scaffold release available?
 #   phasekit status               current phase state (derived from artifacts)
 #   phasekit channel [name]       show or set the self-update channel (stable|edge|<ref>)
@@ -284,11 +290,40 @@ spec_check_verb() {
   return 0
 }
 
+# v0.30.0 (audit B1): `phasekit check` also judges the landing rules of a
+# project that has a baseline (artifacts/lint-baseline.json): every tracked
+# file against it, nothing written; findings in an otherwise clean check are
+# exit 8, as the rules register's. A project without a baseline (no v0.30.0
+# landing yet) is not judged: the first landing writes it.
+lint_check_verb() {
+  local root="$1" crc="$2" dir lrc=0
+  if [[ -z "$root" || "$crc" -eq 6 || ! -e "$root/artifacts/lint-baseline.json" ]]; then
+    return 0
+  fi
+  dir="$(rules_tool_dir "$root" 2>/dev/null)" || dir=""
+  if [[ -z "$dir" || ! -f "$dir/phasekit-lint.py" ]]; then
+    echo "phasekit check: note — artifacts/lint-baseline.json was not checked (this engine has no landing-rules checker)" >&2
+    return 0
+  fi
+  "${PHASEKIT_PYTHON:-python3}" "$dir/phasekit-lint.py" check --repo "$root" || lrc=$?
+  if [[ "$lrc" -eq 3 ]]; then
+    echo "LINT: the landing rules found violations above their baseline (above); docs/QUALITY_GATES.md \"Landing rules\"" >&2
+    SPEC_CHECK_FINDINGS=1
+  elif [[ "$lrc" -ne 0 ]]; then
+    echo "phasekit check: note — the landing-rules checker could not complete (exit $lrc)" >&2
+  fi
+  return 0
+}
+
 verb="${1:-}"
 case "$verb" in
   adopt|bootstrap)
     shift
     profile="${1:-default}"
+    # v0.30.0 (Aaron, 2026-11-15): the vendored on-ramps are legacy. Say so
+    # once, on stderr, then run — a notice, never a refusal: a bare clone with
+    # no install still has only these.
+    echo "phasekit $verb: this creates a VENDORED project (legacy). On a machine with phasekit installed use \`phasekit init [profile]\` instead — it pins the engine outside the repo (docs/INSTALL_LIFECYCLE.md \"phasekit init\"); $verb remains for a bare clone with no install." >&2
     exec "${ENGINE[@]}" "$PWD" --profile "$profile"
     ;;
   upgrade)
@@ -315,6 +350,7 @@ case "$verb" in
     fi
     SPEC_CHECK_FINDINGS=0
     spec_check_verb "$root" "$crc"
+    lint_check_verb "$root" "$crc"
     if [[ "$SPEC_CHECK_FINDINGS" == 1 && "$crc" -eq 0 ]]; then crc=8; fi
     rules_check_verb "$root" "$crc"
     ;;
@@ -380,8 +416,15 @@ case "$verb" in
     ;;
   launch-argv)
     # v0.22.0: the one launcher (O5). Needs no project: it composes, and runs nothing.
+    # v0.30.0: the module's other verbs (`bounds`, `reason`) were unreachable
+    # through this door — the dispatcher hard-wired `argv`, so a supervisor's
+    # `phasekit launch-argv reason --role R --rc N` was answered "unknown
+    # argument" and every container exit logged its reason unavailable. A
+    # leading verb passes through; the default stays `argv`.
     shift
-    exec "${PHASEKIT_PYTHON:-python3}" "$SCRIPT_DIR/phasekit-launch.py" argv "$@"
+    launch_verb=argv
+    case "${1:-}" in argv|bounds|reason) launch_verb="$1"; shift ;; esac
+    exec "${PHASEKIT_PYTHON:-python3}" "$SCRIPT_DIR/phasekit-launch.py" "$launch_verb" "$@"
     ;;
   land)
     # v0.21.0: the landing pass is offered only in the runner — the spelling
@@ -488,6 +531,19 @@ elif d.get("invalid"):
     # act on the project, not the working directory, unless the caller named one
     if (( $# > 0 )) && [[ -n "$root" && " $* " != *" --repo"* ]]; then set -- "$@" --repo "$root"; fi
     exec "${PHASEKIT_PYTHON:-python3}" "$tool_dir/phasekit-rules.py" "$@"
+    ;;
+  lint)
+    # v0.30.0 (audit B1): the landing rules — `phasekit lint check [--paths F]
+    # [--iteration N] [--record F]... [--json]` judges on growth only against
+    # artifacts/lint-baseline.json and writes nothing (the loop alone passes
+    # --update, at a landing); `phasekit lint baseline` measures the tree.
+    # Run from the project's engine (pinned: its pin's, as `rules`), against
+    # the project root, not the working directory.
+    shift
+    root="$(pk_project_root)"
+    tool_dir="$(rules_tool_dir "$root")"
+    if (( $# > 0 )) && [[ -n "$root" && " $* " != *" --repo"* ]]; then set -- "$@" --repo "$root"; fi
+    exec "${PHASEKIT_PYTHON:-python3}" "$tool_dir/phasekit-lint.py" "$@"
     ;;
   tests)
     # v0.27.0: the test-suite hygiene measure. Its own verb, not a `check`

@@ -451,6 +451,17 @@ scripts:
     # loop runs `check` at every landing; `phasekit check` and `phasekit rules
     # check` run it on demand. Absent or empty register: passes. Stdlib only.
 
+  phasekit-lint:
+    path: scripts/phasekit-lint.py
+    required: false
+    ownership: scaffold
+    # v0.30.0 (audit B1) the landing rules — no-provenance, no-text-reads,
+    # alias-expires, sizes — refused on GROWTH only against the project's
+    # artifacts/lint-baseline.json (`check --paths … --update` at every verdict
+    # landing; `phasekit verify` and `phasekit check` judge without writing;
+    # `baseline` measures the tree). The first landing writes the baseline and
+    # judges nothing. Stdlib only.
+
   phasekit-spec:
     path: scripts/phasekit-spec.py
     required: false

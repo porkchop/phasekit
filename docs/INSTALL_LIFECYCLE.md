@@ -185,7 +185,7 @@ Idempotent: on a pinned project it says so and does nothing. Afterwards `phaseki
 
 ## Legacy: the vendored lifecycle (supported until migrated)
 
-Everything below applies to vendored projects only — projects enriched with `phasekit bootstrap` / `phasekit adopt` (legacy) or created before v0.19.0. In a vendored project `phasekit check` and `phasekit upgrade` act on the recorded manifest as described here. `phasekit migrate` (above) converts one to the pinned layout.
+Everything below applies to vendored projects only — projects enriched with `phasekit bootstrap` / `phasekit adopt` (legacy) or created before v0.19.0. In a vendored project `phasekit check` and `phasekit upgrade` act on the recorded manifest as described here. `phasekit migrate` (above) converts one to the pinned layout. Since v0.30.0 `phasekit bootstrap` and `phasekit adopt` say so before they run — one line on stderr pointing at `phasekit init` — because on a machine with phasekit installed `init` is the door for a new or an existing project; the two legacy verbs remain for a bare clone with no install, and refuse nothing.
 
 ```bash
 # Legacy vendored verbs (from inside a vendored project):

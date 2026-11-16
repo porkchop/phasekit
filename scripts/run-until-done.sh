@@ -1136,18 +1136,37 @@ run_verify_gate() {
     fp_measured=0
     echo "  (gate footprint: git status unavailable before the gate — not measured this run)" >&2
   fi
+  # v0.30.0 (audit B4): the gate is told what changed and which tier the loop
+  # expects — PHASEKIT_CHANGED_PATHS (the session's changed paths since the
+  # iteration base, one per line; empty when no base is known and the tree
+  # is clean) and PHASEKIT_TIER (fast | full; full at completion and in
+  # maintenance mode). A gate that ignores them runs its current tier; the
+  # stack templates show the selection idiom. Set for the gate's process only.
+  local _gate_tier _gate_paths
+  _gate_tier="$(verify_memo_tier)"
+  _gate_paths="$(changed_paths_since_base)"
+  # A list past 64 KB (a generated tree left untracked, a mass move) could
+  # exceed the kernel's argument limit and fail `env` itself — a red that no
+  # fix in the tree clears. The gate then gets no list and runs its current
+  # tier, named once.
+  if (( ${#_gate_paths} > 65536 )); then
+    echo "  (gate: PHASEKIT_CHANGED_PATHS withheld — the changed-path list is ${#_gate_paths} bytes; the gate runs its current tier)" >&2
+    _gate_paths=""
+  fi
   verify_start="$(date +%s)"
   if [[ "$invoke" == "bash" ]]; then
     # Project's script provides its own set -e/pipefail.
     # v0.19.0: the project's gate never inherits the engine's project pointer
     # (a project test that runs a phasekit fixture must not be pointed at the
     # real tree); unset in a vendored run already, so this changes nothing there.
-    env -u PHASEKIT_PROJECT_DIR bash "$cmd" >"$log" 2>&1 || verify_status=$?
+    env -u PHASEKIT_PROJECT_DIR PHASEKIT_CHANGED_PATHS="$_gate_paths" PHASEKIT_TIER="$_gate_tier" \
+      bash "$cmd" >"$log" 2>&1 || verify_status=$?
   else
     # PHASEKIT_VERIFY_CMD may be a multi-command compound (e.g.
     # "lint && test"). Force -eo pipefail so a failing earlier
     # command isn't masked by a successful tail.
-    env -u PHASEKIT_PROJECT_DIR bash -eo pipefail -c "$cmd" >"$log" 2>&1 || verify_status=$?
+    env -u PHASEKIT_PROJECT_DIR PHASEKIT_CHANGED_PATHS="$_gate_paths" PHASEKIT_TIER="$_gate_tier" \
+      bash -eo pipefail -c "$cmd" >"$log" 2>&1 || verify_status=$?
   fi
   verify_elapsed=$(( $(date +%s) - verify_start ))
   if [[ "$fp_measured" -eq 1 ]]; then
@@ -2253,6 +2272,33 @@ Make them stageable (an empty or nested repository: remove its .git or move it o
       unstage_verdicts_after_refusal
       return 1
     fi
+    # v0.30.0 (audit B2): a maintenance iteration adds nothing under a code
+    # root (maintenance_scope_refusals).
+    shape_bad="$(maintenance_scope_refusals)"
+    if [[ -n "$shape_bad" ]]; then
+      record_maintenance_scope_refusal "$shape_bad"
+      unstage_verdicts_after_refusal
+      return 1
+    fi
+    # v0.30.0 (audit B4): a completion whose full tier no longer fits its
+    # session is refused until the record carries the budget deferral
+    # (verify_budget_refusals) — never a phase commit.
+    shape_bad="$(verify_budget_refusals)"
+    if [[ -n "$shape_bad" ]]; then
+      record_verify_budget_refusal "$shape_bad"
+      unstage_verdicts_after_refusal
+      return 1
+    fi
+    # v0.30.0 (audit B1): the landing rules, refused on growth only against
+    # artifacts/lint-baseline.json; a green call writes or rewrites the
+    # baseline and stages it into this commit (lint_refusals update). Last,
+    # so the baseline is written only for a landing nothing else refuses.
+    shape_bad="$(lint_refusals update)"
+    if [[ -n "$shape_bad" ]]; then
+      record_lint_refusal "$shape_bad"
+      unstage_verdicts_after_refusal
+      return 1
+    fi
   fi
 
   # Pre-commit verification gate. On failure, leave changes staged so the
@@ -3274,7 +3320,11 @@ verify_memo_tier() {
   # The tier the project's gate is about to run: the doctrine
   # (docs/QUALITY_GATES.md "Verify budget") makes a gate run FULL when
   # project-complete.json exists, fast otherwise. The loop cannot see inside
-  # the project's script; presence of the record is the contract.
+  # the project's script; presence of the record is the contract — and since
+  # v0.30.0 the gate is also TOLD (PHASEKIT_TIER), so a gate that reads it
+  # agrees with the memo. A maintenance iteration (B2) edits tests, so every
+  # one of its landings runs full.
+  if [[ "${ITERATION_MODE:-standard}" == maintenance ]]; then echo full; return 0; fi
   if [[ -f "$ARTIFACTS_DIR/project-complete.json" ]]; then echo full; else echo fast; fi
 }
 
@@ -3783,6 +3833,254 @@ docs/acceptance.json is this project's acceptance ledger (docs/QUALITY_GATES.md 
   - a malformed entry: \`id\` is \`AC#\` + letters, digits, dots, hyphens; \`text\` non-empty; \`status\` one of open | met | superseded | withdrawn;
   - a duplicate id: give the newer criterion a new id.
 \`phasekit spec check\` runs the same check. THEN RE-WRITE THE RECORD YOU WROTE (same content is fine): the loop lands only a verdict written after this refusal. End your turn — the loop retries the landing."
+}
+
+changed_paths_since_base() {
+  # v0.30.0 (audit B4): the session's changed paths — tracked changes since
+  # the iteration base (the intake commit, else the work base), plus what is
+  # staged or untracked now — one per line, sorted, unique; nothing when no
+  # base is known and the tree is clean. The project's gate reads it as
+  # PHASEKIT_CHANGED_PATHS to run the affected tests as its fast tier. Never
+  # fails and never judges: a path's presence is a fact, not a verdict.
+  local base n g=(git -c core.quotePath=false)
+  n="$(normalize_iteration_label "$(supervising_iteration_json)")"
+  base="$(iteration_base_sha "$n")"
+  {
+    if [[ -n "$base" ]]; then "${g[@]}" diff --name-only "$base" 2>/dev/null || true; fi
+    "${g[@]}" diff --name-only HEAD 2>/dev/null || true
+    "${g[@]}" diff --cached --name-only 2>/dev/null || true
+    "${g[@]}" ls-files --others --exclude-standard 2>/dev/null || true
+  } | grep -v '^$' | sort -u || true
+  return 0
+}
+
+lint_refusals() {
+  # v0.30.0 (audit B1): the landing rules — no-provenance, no-text-reads,
+  # alias-expires, sizes (scripts/phasekit-lint.py) — judged over the paths
+  # this landing changes, against artifacts/lint-baseline.json, on GROWTH
+  # only: a count that rose in a changed path is a finding (one line per
+  # line); equal or lower passes. Prints the findings, nothing otherwise.
+  # $1 = update: the commit path — the paths are the staged ones and a green
+  #      call writes the baseline (the first landing on this engine writes
+  #      it over the whole tree and judges nothing) or rewrites the judged
+  #      entries downward, then stages it into the commit being made;
+  #      staged: the wrap-up — the staged paths, nothing written;
+  #      working (default): `phasekit verify` — the working tree's changes
+  #      and untracked files, nothing written.
+  # Records that ride carry `aliases_added`; the supervising iteration's
+  # number drives alias expiry. Silent, never a refusal, when the checker is
+  # missing or cannot complete (fail-open: a WARN names it).
+  local mode="${1:-working}" tool="${ENGINE_DIR:-$ROOT_DIR}/scripts/phasekit-lint.py"
+  local f recs=() args=() n paths out rc=0 err
+  for f in phase-approval.json project-complete.json; do
+    [[ -f "$ARTIFACTS_DIR/$f" ]] || continue
+    artifact_never_landed "$ARTIFACTS_DIR/$f" || continue
+    if [[ "$f" == project-complete.json ]]; then completion_record_rides || continue; fi
+    recs+=(--record "$ARTIFACTS_DIR/$f")
+  done
+  if [[ ! -f "$tool" ]]; then
+    echo "run-until-done: WARN — landing rules check skipped: $tool is missing" >&2
+    return 0
+  fi
+  n="$(normalize_iteration_label "$(supervising_iteration_json)")"
+  [[ -n "$n" ]] && args+=(--iteration "$n")
+  [[ "$mode" == update ]] && args+=(--update)
+  # The judged paths are everything changed since the baseline LAST MOVED —
+  # the newest commit that touched it (every verdict landing stages it) up to
+  # HEAD — plus this landing's own staged (or working) changes. A checkpoint
+  # or wip commit between two landings carries no baseline, so a line it
+  # committed is still judged at the next verdict, never slipped past it.
+  # core.quotePath=false: a non-ASCII path arrives as itself, not as git's
+  # quoted octal literal (which the checker could not find and would skip).
+  local since="" range="" g=(git -c core.quotePath=false)
+  since="$(git log -n 1 --format=%H HEAD -- "$ARTIFACTS_DIR/lint-baseline.json" 2>/dev/null || true)"
+  if [[ -n "$since" ]]; then range="$("${g[@]}" diff --name-only "$since" HEAD 2>/dev/null || true)"; fi
+  case "$mode" in
+    update|staged) paths="$( { printf '%s\n' "$range"; "${g[@]}" diff --cached --name-only 2>/dev/null; } | sort -u || true)" ;;
+    *) paths="$( { printf '%s\n' "$range"; "${g[@]}" diff --name-only HEAD 2>/dev/null; "${g[@]}" ls-files --others --exclude-standard 2>/dev/null; } | sort -u || true)" ;;
+  esac
+  err="$(mktemp)" || return 0
+  out="$(printf '%s\n' "$paths" | python3 "$tool" check --repo "$ROOT_DIR" --paths - \
+         ${recs[@]+"${recs[@]}"} ${args[@]+"${args[@]}"} 2>"$err")" || rc=$?
+  if [[ "$rc" -eq 3 ]]; then
+    printf '%s\n' "$out"
+  elif [[ "$rc" -ne 0 ]]; then
+    echo "run-until-done: WARN — landing rules check skipped: the checker exited $rc ($(head -n 1 "$err" 2>/dev/null))" >&2
+  elif [[ "$mode" == update ]]; then
+    grep '^phasekit lint: ' <<<"$out" >&2 || true
+    if [[ -f "$ARTIFACTS_DIR/lint-baseline.json" ]]; then
+      git add -- "$ARTIFACTS_DIR/lint-baseline.json" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$err"
+  return 0
+}
+
+record_lint_refusal() {
+  # $1 = lint_refusals' lines (or a maintenance-scope / verify-budget line at
+  # the wrap-up); $2 = "once" (the wrap-up): the same unchanged refusal
+  # already standing spends no second breaker attempt.
+  local lines label="lint"
+  lines="$(printf '%s\n' "$1" | sed -n '1,40p')"
+  echo "run-until-done: REFUSED — the landing rules found NEW violations in the paths this landing changes:" >&2
+  printf '%s\n' "$lines" | sed 's/^/  /' >&2
+  if [[ "${2:-}" == once ]] && jq -e --arg l "$label" --arg t "$lines" \
+       '.commit_refusal == true and .label == $l and ((.log_tail // "") | tostring | contains($t))' \
+       "$ARTIFACTS_DIR/phase-verify-failed.json" >/dev/null 2>&1; then
+    echo "  (already recorded for these findings; no breaker attempt spent)" >&2
+    return 0
+  fi
+  record_commit_refusal "$label" "$lines
+The landing rules (docs/QUALITY_GATES.md \"Landing rules\") refuse a landing only where a count ROSE in a file it changed, against artifacts/lint-baseline.json (the project's own baseline, written by the loop, never hand-edited). Existing debt is never refused; only its growth is. Fix each line above, in the file it names:
+  - no-provenance: a source or test line must not cite a phase, iteration, criterion or roadmap id (AC#n, AC-En, iteration n, phase n, Rn, Provenance:) — say what the code does, not which record asked for it; the record and docs/ carry the provenance;
+  - no-text-reads: a test must not open a source, markup, style or doc file as text — test the behaviour through the module's interface, or read the declared surface through \$PHASEKIT_CONTRACT; a fixture under tests/fixtures/ is fine;
+  - alias-expires: remove the alias and its callers, or declare it in this record's \"aliases_added\": [{\"name\": \"<alias>\", \"in\": \"<path>\", \"until\": <iteration number>}] and say in the record why it must outlive this iteration;
+  - sizes: a doc over 40 KB, a module over 600 lines or a docs/PHASES.md section over 60 lines may not grow — split it, or move what does not belong.
+\`phasekit lint check\` runs the same check. THEN RE-WRITE THE RECORD YOU WROTE (same content is fine): the loop lands only a verdict written after this refusal. End your turn — the loop retries the landing."
+}
+
+maintenance_scope_refusals() {
+  # v0.30.0 (audit B2): a maintenance iteration pays debt down and adds no
+  # file under a code root (src app server packages orchestrator worker);
+  # edits and deletions pass, and so do additions of tests, docs, fixtures,
+  # artifacts, contracts and gate scripts. $1 = working: judge the working
+  # tree's untracked files (`phasekit verify`); else the staged additions.
+  # Prints one line per refused path; nothing in any other mode.
+  [[ "${ITERATION_MODE:-standard}" == maintenance ]] || return 0
+  local p added
+  if [[ "${1:-}" == working ]]; then
+    added="$(git ls-files --others --exclude-standard 2>/dev/null || true)"
+  else
+    added="$(git diff --cached --name-only --diff-filter=A 2>/dev/null || true)"
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    case "$p" in
+      */tests/*|*/test/*|*/__tests__/*|*/fixtures/*|*.test.*|*.spec.*|*/test_*.py|*_test.py) continue ;;
+      src/*|app/*|server/*|packages/*|orchestrator/*|worker/*)
+        echo "$p: added under a code root in a maintenance iteration (additions there belong to a product iteration)" ;;
+    esac
+  done <<<"$added"
+  return 0
+}
+
+record_maintenance_scope_refusal() {
+  # $1 = maintenance_scope_refusals' lines; $2 = "once" (the wrap-up): the
+  # same unchanged refusal already standing spends no second breaker attempt.
+  local lines label="maintenance-scope"
+  lines="$(printf '%s\n' "$1" | sed -n '1,20p')"
+  echo "run-until-done: REFUSED — a maintenance iteration adds no file under a code root:" >&2
+  printf '%s\n' "$lines" | sed 's/^/  /' >&2
+  if [[ "${2:-}" == once ]] && jq -e --arg l "$label" --arg t "$lines" \
+       '.commit_refusal == true and .label == $l and ((.log_tail // "") | tostring | contains($t))' \
+       "$ARTIFACTS_DIR/phase-verify-failed.json" >/dev/null 2>&1; then
+    echo "  (already recorded for these findings; no breaker attempt spent)" >&2
+    return 0
+  fi
+  record_commit_refusal "$label" "$lines
+This iteration runs in MAINTENANCE mode (PHASEKIT_ITERATION_MODE=maintenance, the supervisor's grade): it is bounded to docs, tests, ledgers, learnings, contracts, gate scripts and lint-baseline paydown — it may edit and delete under a code root, and may add tests, docs, fixtures and artifacts, but it adds nothing under src/ app/ server/ packages/ orchestrator/ worker/. Remove the added file(s) above (a module split that needs a new file is a product iteration's work: write artifacts/phase-blocked.json saying so instead), THEN RE-WRITE THE RECORD YOU WROTE (same content is fine): the loop lands only a verdict written after this refusal. End your turn — the loop retries the landing."
+}
+
+verify_budget_refusals() {
+  # v0.30.0 (audit B4, decided: completion only): a completion is refused
+  # while the full tier's measured P90 (the cost ledger) exceeds 25 % of the
+  # session bound, until the record carries the deferral key
+  # full-tier-over-budget — or the ledger already holds it open, which asks
+  # nothing twice. Never a phase commit; nothing standalone (no bound) or
+  # before the full tier has a measurement (a prior is not evidence). The
+  # supervisor's deferral route turns the key into a maintenance request.
+  # Prints one line, or nothing.
+  local f="$ARTIFACTS_DIR/project-complete.json" g90 cap span
+  span="$(verify_budget_span)"
+  [[ "$span" -gt 0 ]] || return 0
+  [[ -f "$f" ]] || return 0
+  artifact_never_landed "$f" || return 0
+  completion_record_rides || return 0
+  g90="$(cost_p90 g_full)"
+  [[ -n "$g90" ]] || return 0
+  cap=$(( span / 4 ))
+  (( g90 > cap )) || return 0
+  local key_filter='[(.deferrals // [])[] | select(type == "object") | (.key // "") | tostring] | index("full-tier-over-budget") != null'
+  local open_filter='[(.open // [])[] | select(type == "object") | (.key // "") | tostring] | index("full-tier-over-budget") != null'
+  if jq -e "$key_filter" "$f" >/dev/null 2>&1; then return 0; fi
+  if jq -e "$key_filter" "$ARTIFACTS_DIR/phase-approval.json" >/dev/null 2>&1; then return 0; fi
+  if jq -e "$open_filter" "$ARTIFACTS_DIR/deferrals.json" >/dev/null 2>&1; then return 0; fi
+  if git show "HEAD:artifacts/deferrals.json" 2>/dev/null | jq -e "$open_filter" >/dev/null 2>&1; then return 0; fi
+  echo "the full verify tier's measured P90 is ${g90}s, over 25% of this session's bound (${span}s; the budget is ${cap}s), and the completion record carries no deferral with key full-tier-over-budget"
+  return 0
+}
+
+verify_budget_span() {
+  # The bound the budget is judged against: this session's (the watchdog's
+  # DEADLINE_SPAN), else — for the model's own `phasekit verify`, which arms
+  # no watchdog — the newest session the cost ledger recorded; 0 when none is
+  # known (nothing is judged). One reader for the refusal and its record.
+  local span="${DEADLINE_SPAN:-0}"
+  if [[ "$span" -le 0 ]]; then
+    span="$(jq -r '((.sessions // []) | last | .bound_s) // 0' "$ARTIFACTS_DIR/logs/cost-ledger.json" 2>/dev/null)" || span=0
+    [[ "$span" =~ ^[0-9]+$ ]] || span=0
+  fi
+  echo "$span"
+}
+
+record_verify_budget_refusal() {
+  # $1 = verify_budget_refusals' line; $2 = "once" (the wrap-up): the same
+  # unchanged refusal already standing spends no second breaker attempt.
+  local line label="verify-budget" g90 cap
+  line="$1"
+  g90="$(cost_p90 g_full)"; cap=$(( $(verify_budget_span) / 4 ))
+  echo "run-until-done: REFUSED — the completion does not fit its session: $line" >&2
+  if [[ "${2:-}" == once ]] && jq -e --arg l "$label" --arg t "$line" \
+       '.commit_refusal == true and .label == $l and ((.log_tail // "") | tostring | contains($t))' \
+       "$ARTIFACTS_DIR/phase-verify-failed.json" >/dev/null 2>&1; then
+    echo "  (already recorded for this refusal; no breaker attempt spent)" >&2
+    return 0
+  fi
+  record_commit_refusal "$label" "$line
+The full verify tier no longer fits the session (docs/QUALITY_GATES.md \"Verify budget\"): its measured P90 (${g90}s, artifacts/logs/cost-ledger.json) is over 25% of the bound (${cap}s). The work is done; the suite is the debt, and a completion names it so the supervisor can file the diet as maintenance work. Add this entry to the \"deferrals\" array of artifacts/project-complete.json (keep every other entry):
+  {\"key\": \"full-tier-over-budget\", \"item\": \"the full verify tier takes ${g90} s at P90, over 25% of the session bound (${cap} s)\", \"reason\": \"measured by the loop's cost ledger; the suite needs a diet by measured duration (docs/QUALITY_GATES.md 'Verify budget', phasekit tests report)\", \"severity\": \"MAJOR\", \"suggested_task\": \"split or diet the full tier until its P90 is under ${cap} s\"}
+A key already open in artifacts/deferrals.json is not asked for again. Phase commits are never refused for this. THEN RE-WRITE THE RECORD (the entry above is the change): the loop lands only a verdict written after this refusal. End your turn — the loop retries the landing."
+}
+
+compose_maintenance_prompt() {
+  # v0.30.0 (audit B2): the maintenance-mode overrides, prepended to the
+  # standard prompt at runtime exactly as compose_light_prompt does — no new
+  # file ships downstream; the semantics live beside the loop that enforces
+  # them (maintenance_scope_refusals, lint_refusals, verify_memo_tier).
+  local base_prompt="$1"
+  cat <<'MAINT_EOF'
+=== PHASEKIT MAINTENANCE MODE (this session) ===
+This session runs in MAINTENANCE execution mode: the task pays down debt the
+loop measured — artifacts/lint-baseline.json (provenance citations in code,
+tests that read source or docs as text, modules and docs over their size
+limits, expired aliases), a test suite over its time budget, ledgers to
+settle, LEARNINGS to curate, contracts or gate scripts to refresh. These
+rules OVERRIDE the standard operating rules (your system prompt) wherever
+they conflict:
+- There are NO acceptance criteria and NO change request for this task: the
+  intake names the planned paths and a one-line purpose. Work only on them.
+- artifacts/lint-baseline.json is the work list: a count you bring down is
+  rewritten downward at the landing; a count you raise is refused.
+- Add NO file under a code root (src/ app/ server/ packages/ orchestrator/
+  worker/): edit and delete there freely; an addition there belongs to a
+  product iteration and the landing refuses it. New tests, docs, fixtures
+  and artifacts are fine.
+- Behaviour never changes: a test you rewrite pins the same behaviour through
+  the module's interface; a module you split keeps its public surface.
+- Every landing runs the FULL verify tier (you are editing tests). Run
+  `phasekit verify` before you write your record and make it pass.
+- When the planned paths are done, write artifacts/project-complete.json
+  (the loop stamps it kind: maintenance); for an intermediate landing of a
+  long diet write artifacts/phase-approval.json. Both carry `deferrals` and
+  `closes` as usual.
+- If the planned paths turn out to need a code-root addition or a behaviour
+  change, write artifacts/phase-blocked.json saying what, and stop.
+- The loop owns every commit: never run git commands that write history, refs or the index (commit, add, rm, mv, reset, restore, checkout, switch, stash, merge, rebase, cherry-pick, revert, tag, branch -f/-D, update-ref, worktree, push) — the command guard refuses them. Write your verdict artifact; the loop commits it, verify-gated. To undo an edit of your own, edit the file back (`git show HEAD:<path> > <path>` restores the committed bytes).
+- Scratch files go in artifacts/scratch/ (ignored, never committed, cleared when an iteration starts) or /tmp — never elsewhere in the tree: the loop commits everything else it finds.
+=== END MAINTENANCE MODE OVERRIDES ===
+
+MAINT_EOF
+  cat "$base_prompt"
 }
 
 record_rules_register_refusal() {
@@ -4614,7 +4912,9 @@ stamp_verdict_facts() {
       | (if $kind == "completion" and ((.final_phase // null) == null) and $p != "" then .final_phase = $p else . end)
       | (if $kind == "completion" and ((.recorded_by // null) == null) then
            .recorded_by = "the session; stamped at landing by phasekit run-until-done.sh (v0.18.0): iteration, base and final_phase from the loop, deferrals = the open set in artifacts/deferrals.json"
-         else . end)' "$f" 2>/dev/null)" || return 0
+         else . end)
+      | (if $kind == "completion" and $mode == "maintenance" then .kind = "maintenance" else . end)' \
+      --arg mode "${ITERATION_MODE:-standard}" "$f" 2>/dev/null)" || return 0
   if _rewrite_json_keeping_mtime "$f" "$out"; then
     if [[ -n "$msg" ]]; then echo "$msg" >&2; fi
   fi
@@ -4726,16 +5026,22 @@ reset_derived_state() {
   # recomputed by the landing that owns them (review round 1). $1 = "unstage"
   # keeps them out of the index only (the files stay as they are).
   local mode="${1:-restore}" rel p
-  rel="artifacts/deferrals.json"
-  if [[ "$mode" == unstage ]]; then
-    git reset -q -- "$ARTIFACTS_DIR/deferrals.json" 2>/dev/null || true
-  elif git cat-file -e "HEAD:$rel" 2>/dev/null; then
-    git reset -q -- "$ARTIFACTS_DIR/deferrals.json" 2>/dev/null || true
-    git checkout -q HEAD -- "$rel" 2>/dev/null || true
-  else
-    git reset -q -- "$ARTIFACTS_DIR/deferrals.json" 2>/dev/null || true
-    rm -f "$ARTIFACTS_DIR/deferrals.json"
-  fi
+  # v0.30.0: the landing rules' baseline (artifacts/lint-baseline.json) is
+  # derived state of the same kind — written by the landing that owns it,
+  # never carried by a checkpoint, and put back to HEAD's copy on a refusal
+  # (a rewritten baseline left staged would ride the next wip commit and move
+  # the "since the baseline last moved" range past unjudged work).
+  for rel in artifacts/deferrals.json artifacts/lint-baseline.json; do
+    if [[ "$mode" == unstage ]]; then
+      git reset -q -- "$ROOT_DIR/$rel" 2>/dev/null || true
+    elif git cat-file -e "HEAD:$rel" 2>/dev/null; then
+      git reset -q -- "$ROOT_DIR/$rel" 2>/dev/null || true
+      git checkout -q HEAD -- "$rel" 2>/dev/null || true
+    else
+      git reset -q -- "$ROOT_DIR/$rel" 2>/dev/null || true
+      rm -f "$ROOT_DIR/$rel"
+    fi
+  done
   while IFS= read -r -d '' p; do
     [[ "$p" == artifacts/iterations/*/*.json ]] || continue
     git reset -q -- "$ROOT_DIR/$p" 2>/dev/null || true
@@ -5142,6 +5448,21 @@ phasekit_verify() {
     echo "phasekit verify: ids are never deleted or renumbered — put a lost entry back as superseded (superseded_by) or withdrawn (reason); fix malformed entries (docs/QUALITY_GATES.md \"Spec integrity gate\", ledger mode); then run it again (\`phasekit spec check\` is the same check). The gate was not run." >&2
     return 1
   fi
+  # v0.30.0: the same three refusals the landing applies (B2, B4, B1), judged
+  # over the working tree, nothing written.
+  shape_bad="$(maintenance_scope_refusals working)"
+  if [[ -n "$shape_bad" ]]; then
+    echo "phasekit verify: RED — the landing will refuse this verdict: a maintenance iteration adds no file under a code root:" >&2
+    printf '%s\n' "$shape_bad" | sed -n '1,20s/^/  /p' >&2
+    echo "phasekit verify: remove the added file(s) (the work belongs to a product iteration), or edit an existing module instead; then run it again. The gate was not run." >&2
+    return 1
+  fi
+  shape_bad="$(verify_budget_refusals)"
+  if [[ -n "$shape_bad" ]]; then
+    echo "phasekit verify: RED — the landing will refuse this completion: $shape_bad." >&2
+    echo "phasekit verify: add a deferral entry with key full-tier-over-budget to artifacts/project-complete.json (the landing's refusal text gives the entry), then run it again. The gate was not run." >&2
+    return 1
+  fi
   drv="$(evidence_driver)"
   stage_landing_tree "$drv" landing
   if [[ -n "${STAGE_LOCKED:-}" ]]; then
@@ -5155,6 +5476,21 @@ phasekit_verify() {
     return 1
   fi
   if [[ -n "$drv" ]]; then write_phase_evidence "$drv"; fi
+  # v0.30.0 (review MAJOR 5): the landing rules are judged AFTER the staging,
+  # over the same paths the landing judges, and a green call writes and
+  # stages the baseline exactly as the landing will — so the tree the memo
+  # records is the tree the commit gate stages, and the verdict is reused
+  # (a baseline written only at the landing changed the index tree and
+  # missed the memo on every first landing). A red call writes nothing.
+  shape_bad="$(lint_refusals update)"
+  if [[ -n "$shape_bad" ]]; then
+    git reset -q -- "$ARTIFACTS_DIR/phase-approval.json" "$ARTIFACTS_DIR/project-complete.json" 2>/dev/null || true
+    reset_derived_state unstage
+    echo "phasekit verify: RED — the landing will refuse this verdict: the landing rules (docs/QUALITY_GATES.md \"Landing rules\") found NEW violations in the paths you changed:" >&2
+    printf '%s\n' "$shape_bad" | sed -n '1,40s/^/  /p' >&2
+    echo "phasekit verify: a count may not rise in a file you touched — remove the new citation, text read or alias, or split the file; declare a deliberate alias in the record's aliases_added with an until iteration; then run it again (\`phasekit lint check\` is the same check). The gate was not run." >&2
+    return 1
+  fi
   echo "phasekit verify: the tree is staged exactly as the commit will stage it; running the gate ($tier tier)."
   if [[ "$MODEL_ENV_REUSABLE" != 1 ]]; then
     echo "phasekit verify: this shell's environment is not the loop's ($envdiff) — the verdict is shown, not memoised; the commit gate runs its own."
@@ -6870,6 +7206,28 @@ wrapup_commit() {
     fi
   fi
   if [[ -n "$_wdrv" ]]; then
+    # v0.30.0: and for a landing the landing rules (B1), the maintenance scope
+    # (B2) or the verify budget (B4) refuse — judged over the staged tree.
+    _wlint="$(maintenance_scope_refusals)"
+    if [[ -n "$_wlint" ]]; then
+      record_maintenance_scope_refusal "$_wlint" once
+    else
+      _wlint="$(verify_budget_refusals)"
+      if [[ -n "$_wlint" ]]; then
+        record_verify_budget_refusal "$_wlint" once
+      else
+        _wlint="$(lint_refusals staged)"
+        [[ -z "$_wlint" ]] || record_lint_refusal "$_wlint" once
+      fi
+    fi
+    if [[ -n "$_wlint" ]]; then
+      echo "Wrap-up: the verdicts stay out (the landing rules, the maintenance scope or the verify budget refuse them); committing the rest as a checkpoint." >&2
+      git reset -q -- "$ARTIFACTS_DIR/phase-approval.json" "$ARTIFACTS_DIR/project-complete.json" "$ARTIFACTS_DIR/lint-baseline.json" 2>/dev/null || true
+      _wdrv=""
+      _wnote="; ALSO your verdict was kept out because the landing rules, the maintenance scope or the verify budget refuse it ($(printf '%s\n' "$_wlint" | sed -n '1,2p' | tr '\n' ' ')) — fix it (phasekit lint check; artifacts/phase-verify-failed.json says how)"
+    fi
+  fi
+  if [[ -n "$_wdrv" ]]; then
     if artifact_never_landed "$_wdrv"; then write_phase_evidence "$_wdrv"; fi
   else
     reset_derived_state
@@ -6941,6 +7299,10 @@ wrapup_commit() {
     write_session_handoff true "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: docs/ROADMAP.md entries this iteration added under ## Next are still unchecked (artifacts/phase-verify-failed.json names them) — tick each built one (phasekit roadmap done R<n> --iteration <label>), tick one decided against with --not-built \"<why>\", or name one left for a later iteration in the record's roadmap_open, and end your turn; the loop lands the verdict"
   elif [[ -n "$_wshape" ]]; then
     write_session_handoff true "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: its deferral entries lack an \`item\` (artifacts/phase-verify-failed.json names them) — give each an \`item\`, keep its key, and end your turn; the loop lands the verdict"
+  elif [[ -n "${_wledger:-}" ]]; then
+    write_session_handoff true "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: the acceptance ledger (docs/acceptance.json) has findings (artifacts/phase-verify-failed.json names them) — fix each one (\`phasekit spec check\` is the same check), re-write your record, and end your turn; the loop lands the verdict"
+  elif [[ -n "${_wlint:-}" ]]; then
+    write_session_handoff true "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: the landing rules, the maintenance scope or the verify budget refuse it (artifacts/phase-verify-failed.json names the lines and the fix; \`phasekit lint check\` is the same check) — fix it, re-write your record, and end your turn; the loop lands the verdict"
   elif [[ -n "${STAGE_FAILED:-}" ]]; then
     write_session_handoff true "standing work was committed at wrap-up EXCEPT paths git cannot stage: $STAGE_FAILED — make them stageable (an empty or nested repository: remove its .git or move it outside the tree; an unreadable file: fix its permissions) or remove them, then continue from the next unapproved phase"
   else
@@ -6962,7 +7324,9 @@ wrapup_commit() {
     return 0
   fi
   # a refusal the wrap-up could not stage past still stands (review round 6)
-  [[ -n "${STAGE_FAILED:-}" || -n "$_wshape" || -n "$_wrules" ]] || clear_commit_refusal
+  # v0.30.0: a landing-rules (or ledger) refusal standing at the wrap-up is
+  # kept for the repair turn too — until now the checkpoint commit cleared it.
+  [[ -n "${STAGE_FAILED:-}" || -n "$_wshape" || -n "$_wrules" || -n "${_wledger:-}" || -n "${_wlint:-}" ]] || clear_commit_refusal
   auto_push_if_enabled
 }
 
@@ -7467,6 +7831,17 @@ if [[ "$ITERATION_MODE" == "light" ]] && ! light_verify_configured; then
   echo "run-until-done: light mode requested but the verify gate is absent or still the stub (PHASEKIT_VERIFY_CONFIGURED=1 required) — running standard mode instead."
   ITERATION_MODE="standard"
 fi
+# v0.30.0 (audit B2): maintenance mode has the same eligibility — it edits
+# tests, so a stub gate would verify nothing — and an unknown mode word runs
+# standard, named once (never silently another mode).
+if [[ "$ITERATION_MODE" == "maintenance" ]] && ! light_verify_configured; then
+  echo "run-until-done: maintenance mode requested but the verify gate is absent or still the stub (PHASEKIT_VERIFY_CONFIGURED=1 required) — running standard mode instead."
+  ITERATION_MODE="standard"
+fi
+if [[ "$ITERATION_MODE" != "light" && "$ITERATION_MODE" != "standard" && "$ITERATION_MODE" != "maintenance" ]]; then
+  echo "run-until-done: PHASEKIT_ITERATION_MODE='$ITERATION_MODE' is not standard, light or maintenance — running standard mode."
+  ITERATION_MODE="standard"
+fi
 if [[ "$ITERATION_MODE" == "light" ]]; then
   MAX_ITERATIONS="${MAX_ITERATIONS:-2}"
   VERIFY_MAX_ATTEMPTS="${VERIFY_MAX_ATTEMPTS:-2}"
@@ -7474,6 +7849,13 @@ if [[ "$ITERATION_MODE" == "light" ]]; then
   compose_light_prompt "$PROMPT_FILE" > "$LIGHT_PROMPT_FILE"
   PROMPT_FILE="$LIGHT_PROMPT_FILE"
   echo "Light execution mode: single collapsed phase, iteration cap $MAX_ITERATIONS, verify breaker $VERIFY_MAX_ATTEMPTS, default-model review before the final commit."
+elif [[ "$ITERATION_MODE" == "maintenance" ]]; then
+  MAX_ITERATIONS="${MAX_ITERATIONS:-50}"
+  VERIFY_MAX_ATTEMPTS="${VERIFY_MAX_ATTEMPTS:-3}"
+  LIGHT_PROMPT_FILE="$(mktemp)"
+  compose_maintenance_prompt "$PROMPT_FILE" > "$LIGHT_PROMPT_FILE"
+  PROMPT_FILE="$LIGHT_PROMPT_FILE"
+  echo "Maintenance execution mode: no criteria, the full verify tier at every landing, no additions under a code root, artifacts/lint-baseline.json as the work list."
 else
   MAX_ITERATIONS="${MAX_ITERATIONS:-50}"
   VERIFY_MAX_ATTEMPTS="${VERIFY_MAX_ATTEMPTS:-3}"

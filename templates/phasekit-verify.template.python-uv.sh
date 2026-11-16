@@ -96,8 +96,13 @@ fi
 # The tier (docs/QUALITY_GATES.md "Verify budget"): FULL exactly when
 # artifacts/project-complete.json exists — a project never reaches "done" on
 # the fast tier alone — else FAST, which excludes tests marked `slow`.
+# v0.30.0: the loop also TELLS the gate its tier (PHASEKIT_TIER=fast|full:
+# full at completion and in maintenance mode); it wins over the record's
+# presence, and --fast/--full win over both.
 if [[ -n "$TIER_OVERRIDE" ]]; then
   TIER="$TIER_OVERRIDE"; TIER_WHY="forced by --$TIER_OVERRIDE"
+elif [[ "${PHASEKIT_TIER:-}" == full || "${PHASEKIT_TIER:-}" == fast ]]; then
+  TIER="$PHASEKIT_TIER"; TIER_WHY="PHASEKIT_TIER=$PHASEKIT_TIER from the loop"
 elif [[ -f artifacts/project-complete.json ]]; then
   TIER=full; TIER_WHY="artifacts/project-complete.json present: the completion runs everything"
 else
@@ -107,6 +112,30 @@ if [[ "$TIER" == full ]]; then
   PYTEST_ARGS=(pytest -q)
 else
   PYTEST_ARGS=(pytest -q -m "not slow")
+fi
+# v0.30.0 (opt-in): the AFFECTED tests as the fast tier. The loop hands the
+# gate PHASEKIT_CHANGED_PATHS (the session's changed paths, one per line).
+# With PHASEKIT_AFFECTED_TESTS=1 set in this file, a fast run whose changed
+# paths name test files runs those files only (the full tier is unchanged);
+# a change that names no test file, or that touches a source module, keeps
+# the whole fast tier — selection by module import is the project's to add
+# (pytest-testmon or pytest-picked do it well). Off by default: it is the
+# project's call which selection is sound for its tree.
+PHASEKIT_AFFECTED_TESTS="${PHASEKIT_AFFECTED_TESTS:-0}"
+AFFECTED=()
+if [[ "$PHASEKIT_AFFECTED_TESTS" == 1 && "$TIER" == fast && -n "${PHASEKIT_CHANGED_PATHS:-}" ]]; then
+  only_tests=1
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    case "$p" in
+      tests/*test_*.py|tests/*_test.py) [[ -f "$p" ]] && AFFECTED+=("$p") ;;
+      *.py) only_tests=0 ;;
+    esac
+  done <<<"$PHASEKIT_CHANGED_PATHS"
+  if [[ "$only_tests" == 1 && ${#AFFECTED[@]} -gt 0 ]]; then
+    PYTEST_ARGS+=("${AFFECTED[@]}")
+    TIER_WHY="$TIER_WHY; affected tests only (${#AFFECTED[@]} file(s) from PHASEKIT_CHANGED_PATHS)"
+  fi
 fi
 echo "phasekit-verify.sh: $TIER tier ($TIER_WHY)"
 if [[ "$PLAN" == 1 ]]; then
