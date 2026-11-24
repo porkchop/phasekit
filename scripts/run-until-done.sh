@@ -3861,9 +3861,13 @@ lint_refusals() {
   # only: a count that rose in a changed path is a finding (one line per
   # line); equal or lower passes. Prints the findings, nothing otherwise.
   # $1 = update: the commit path — the paths are the staged ones and a green
-  #      call writes the baseline (the first landing on this engine writes
-  #      it over the whole tree and judges nothing) or rewrites the judged
-  #      entries downward, then stages it into the commit being made;
+  #      call writes the baseline or rewrites the judged entries downward,
+  #      then stages it into the commit being made. v0.31.0 (B1 gap): a
+  #      project with NO baseline is a newborn — the checker judges the
+  #      whole tree against an empty one (every violation refuses) and a
+  #      green landing writes it "born clean"; an existing tree's debt is
+  #      adopted by its on-ramp (init/migrate/upgrade write the baseline
+  #      with an origin), never grandfathered here;
   #      staged: the wrap-up — the staged paths, nothing written;
   #      working (default): `phasekit verify` — the working tree's changes
   #      and untracked files, nothing written.
@@ -3885,6 +3889,16 @@ lint_refusals() {
   n="$(normalize_iteration_label "$(supervising_iteration_json)")"
   [[ -n "$n" ]] && args+=(--iteration "$n")
   [[ "$mode" == update ]] && args+=(--update)
+  # v0.31.0 (review MAJOR 2): the baseline judged is HEAD's copy, never one
+  # planted in the working tree — a newborn stays a newborn until a landing
+  # writes the file, and an adopted baseline is the one its on-ramp committed.
+  # (`phasekit verify` writes and stages the same bytes a landing will; the
+  # landing re-derives them, so the memo still sees one tree.)
+  if git cat-file -e "HEAD:artifacts/lint-baseline.json" 2>/dev/null; then
+    git checkout -q HEAD -- "artifacts/lint-baseline.json" 2>/dev/null || true
+  else
+    rm -f "$ARTIFACTS_DIR/lint-baseline.json"
+  fi
   # The judged paths are everything changed since the baseline LAST MOVED —
   # the newest commit that touched it (every verdict landing stages it) up to
   # HEAD — plus this landing's own staged (or working) changes. A checkpoint
@@ -3931,7 +3945,7 @@ record_lint_refusal() {
     return 0
   fi
   record_commit_refusal "$label" "$lines
-The landing rules (docs/QUALITY_GATES.md \"Landing rules\") refuse a landing only where a count ROSE in a file it changed, against artifacts/lint-baseline.json (the project's own baseline, written by the loop, never hand-edited). Existing debt is never refused; only its growth is. Fix each line above, in the file it names:
+The landing rules (docs/QUALITY_GATES.md \"Landing rules\") refuse a landing only where a count ROSE in a file it changed, against artifacts/lint-baseline.json (the project's own baseline, written by the loop, never hand-edited). Existing debt is never refused; only its growth is — and a project with NO baseline yet is a newborn whose whole tree is judged from zero, so every violation in it refuses until the tree is clean. Fix each line above, in the file it names:
   - no-provenance: a source or test line must not cite a phase, iteration, criterion or roadmap id (AC#n, AC-En, iteration n, phase n, Rn, Provenance:) — say what the code does, not which record asked for it; the record and docs/ carry the provenance;
   - no-text-reads: a test must not open a source, markup, style or doc file as text — test the behaviour through the module's interface, or read the declared surface through \$PHASEKIT_CONTRACT; a fixture under tests/fixtures/ is fine;
   - alias-expires: remove the alias and its callers, or declare it in this record's \"aliases_added\": [{\"name\": \"<alias>\", \"in\": \"<path>\", \"until\": <iteration number>}] and say in the record why it must outlive this iteration;

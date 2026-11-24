@@ -2,7 +2,9 @@
 """The landing rules checker, scripts/phasekit-lint.py (v0.30.0, audit B1).
 
 Pinned against the shipped script run as a subprocess over scratch trees:
-  * no baseline: nothing is judged; `--update` writes one over the whole tree;
+  * no baseline: a newborn — the whole tree is judged against an empty baseline
+    (v0.31.0); a green `--update` writes it "born clean"; `baseline --write`
+    adopts an existing tree's counts with an origin;
   * growth in a judged path is a finding naming the lines, and nothing is
     written; equal or lower passes and `--update` rewrites the entry downward;
     an unjudged path is neither judged nor rewritten; a deleted path's entry goes;
@@ -47,40 +49,125 @@ class Tree:
         return json.loads((self.dir / BASELINE).read_text())
 
     def seed(self, extra=None):
-        """A tree with one clean module and a baseline written over it."""
+        """A tree with one clean module (and `extra`, debt included) ADOPTED as the
+        baseline — the on-ramps' door, since a newborn's debt refuses (v0.31.0)."""
         self.write("src/clean.py", "def f():\n    return 1\n")
         for rel, body in (extra or {}).items():
             self.write(rel, body)
-        r = run(self.dir, "check", "--update")
+        r = run(self.dir, "baseline", "--write", "--origin", "the test")
         assert r.returncode == 0, r.stdout + r.stderr
         return self
 
 
 class NoBaseline(unittest.TestCase):
+    """v0.31.0 (B1 gap): no baseline means a newborn — judged whole, from zero."""
+
     def setUp(self):
         self.t = Tree()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.t.dir)]))
 
-    def test_without_update_nothing_is_judged_or_written(self):
+    def test_a_newborn_is_judged_whole_against_an_empty_baseline_whatever_the_paths(self):
         self.t.write("src/a.py", "# built for AC#12 in iteration 3\n")
-        r = run(self.t.dir, "check", "--paths", "-", stdin="src/a.py\n")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("no artifacts/lint-baseline.json yet", r.stdout)
+        self.t.write("tests/test_a.py", "body = open('src/a.py').read()\n")
+        r = run(self.t.dir, "check", "--paths", "-", stdin="src/other.py\n")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("src/a.py: no-provenance — 1 line(s), up from 0 for a newborn (judged from zero)",
+                      r.stdout)
+        self.assertIn("tests/test_a.py:1: no-text-reads", r.stdout)
+        self.assertIn("a newborn — the whole tree is judged against an empty baseline", r.stdout)
+        self.assertNotIn("at the last landing", r.stdout, "there was no last landing")
+        self.assertFalse((self.t.dir / BASELINE).exists(), "a finding writes nothing")
+        r = run(self.t.dir, "check", "--update")
+        self.assertEqual(r.returncode, 3, "--update changes nothing about a refusal")
         self.assertFalse((self.t.dir / BASELINE).exists())
 
-    def test_update_writes_the_baseline_over_the_whole_tree_and_judges_nothing(self):
+    def test_a_newborn_in_a_git_repository_is_judged_over_what_git_owns_only(self):
+        # A gitignored build product under a code root is not the project's code: a
+        # newborn judged over it could never land (review MINOR 4).
+        subprocess.run(["git", "init", "-q", str(self.t.dir)], check=True)
+        self.t.write(".gitignore", "app/static/\n")
+        self.t.write("app/static/bundle.js", "x = 1\n" * 700)
+        self.t.write("app/main.js", "const x = 1;\n")
+        self.t.write("tests/test_b.py", "body = open('app/main.js').read()\n")  # untracked, not ignored
+        r = run(self.t.dir, "check", "--update")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("tests/test_b.py:1: no-text-reads", r.stdout, "untracked files are the project's")
+        self.assertNotIn("bundle.js", r.stdout, "an ignored file is not")
+        (self.t.dir / "tests" / "test_b.py").unlink()
+        r = run(self.t.dir, "check", "--update")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.t.baseline()["rules"]["sizes"], {})
+
+    def test_a_newborn_over_a_size_limit_is_refused_as_a_crossing(self):
+        self.t.write("src/big.py", "x = 1\n" * 601)
+        r = run(self.t.dir, "check", "--update")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("src/big.py: sizes — src/big.py is 601 lines (limit 600)", r.stdout)
+
+    def test_a_clean_newborn_without_update_is_judged_and_nothing_is_written(self):
+        self.t.write("src/a.py", "x = 1\n")
+        r = run(self.t.dir, "check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the first green landing writes it", r.stdout)
+        self.assertFalse((self.t.dir / BASELINE).exists())
+
+    def test_a_clean_newborns_update_writes_an_empty_baseline_born_clean(self):
+        self.t.write("src/a.py", "x = 1\n")
+        r = run(self.t.dir, "check", "--update")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("written: born clean", r.stdout)
+        base = self.t.baseline()
+        self.assertEqual(base["schema"], 1)
+        self.assertEqual(base["rules"], {"no-provenance": {}, "no-text-reads": {}, "sizes": {}})
+        self.assertEqual(base["aliases"], [])
+        self.assertTrue(base["origin"].startswith("born clean: written by the first landing on 20"),
+                        base["origin"])
+
+    def test_baseline_write_adopts_the_tree_with_an_origin(self):
         self.t.write("src/a.py", "# built for AC#12 in iteration 3\nx = 1  # phase 4\n")
         self.t.write("tests/test_a.py", "body = open('src/a.py').read()\n")
         self.t.write("src/big.py", "x = 1\n" * 601)
-        r = run(self.t.dir, "check", "--update")
+        r = run(self.t.dir, "baseline", "--write", "--origin", "phasekit migrate v9.9.9")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("written", r.stdout)
+        self.assertIn("written (adopted) — no-provenance 1 file(s), 2 total; no-text-reads 1 file(s), "
+                      "1 total; sizes 1 file(s), 601 total", r.stdout)
         base = self.t.baseline()
-        self.assertEqual(base["schema"], 1)
         self.assertEqual(base["rules"]["no-provenance"], {"src/a.py": 2})
         self.assertEqual(base["rules"]["no-text-reads"], {"tests/test_a.py": 1})
         self.assertEqual(base["rules"]["sizes"], {"src/big.py": 601})
         self.assertEqual(base["aliases"], [])
+        self.assertRegex(base["origin"], r"^adopted: measured over the whole tree by phasekit migrate "
+                                         r"v9\.9\.9 on \d{4}-\d{2}-\d{2}$")
+        # and the adopted debt is then growth-only: the same tree passes, a rise is refused
+        r = run(self.t.dir, "check", "--paths", "-", stdin="src/a.py\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.t.write("src/a.py", "# AC#1\n# AC#2\n# AC#3\n")
+        r = run(self.t.dir, "check", "--paths", "-", "--update", stdin="src/a.py\n")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.t.baseline()["origin"], base["origin"], "a refusal keeps the origin")
+        self.t.write("src/a.py", "# AC#1\n")
+        r = run(self.t.dir, "check", "--paths", "-", "--update", stdin="src/a.py\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.t.baseline()["origin"], base["origin"], "a rewrite keeps the origin")
+
+    def test_baseline_write_over_a_clean_tree_says_born_clean(self):
+        self.t.write("src/a.py", "x = 1\n")
+        r = run(self.t.dir, "baseline", "--write", "--origin", "phasekit init v9.9.9")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("written (born clean)", r.stdout)
+        self.assertRegex(self.t.baseline()["origin"], r"^born clean: measured over the whole tree by "
+                                                      r"phasekit init v9\.9\.9 on \d{4}-\d{2}-\d{2}$")
+
+    def test_baseline_write_refuses_to_replace_one_without_force(self):
+        self.t.seed({"src/a.py": "# AC#1\n"})
+        before = (self.t.dir / BASELINE).read_text()
+        r = run(self.t.dir, "baseline", "--write", "--origin", "again")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("exists; --write replaces it only with --force", r.stderr)
+        self.assertEqual((self.t.dir / BASELINE).read_text(), before)
+        r = run(self.t.dir, "baseline", "--write", "--origin", "again", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("by again on", self.t.baseline()["origin"])
 
     def test_the_baseline_verb_measures_without_writing(self):
         self.t.write("src/a.py", "# AC#1\n")

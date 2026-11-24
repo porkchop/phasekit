@@ -206,6 +206,17 @@ class EngineFixture(unittest.TestCase):
     def engine(self, tag="v0.19.0"):
         return self.store / tag
 
+    def strip_landing_rules(self, tag="v0.19.0"):
+        """The engine in the store as a pre-v0.30.0 release would be: no landing-rules
+        checker (the clone's synthetic tags are all this working tree)."""
+        eng = self.engine(tag)
+        if not eng.exists():
+            r = self.cli(self.tmp, "engines", "install", tag)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _writable(eng)
+        (eng / "scripts" / "phasekit-lint.py").unlink()
+        return eng
+
     def calls(self):
         p = self.state / "calls"
         return int(p.read_text()) if p.exists() else 0
@@ -265,6 +276,51 @@ class Init(EngineFixture):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already pinned", r.stdout)
         self.assertEqual(_git(proj, "rev-parse", "HEAD"), head)
+
+    def _empty_repo(self, name):
+        proj = self.tmp / name
+        proj.mkdir()
+        _git(proj, "init", "-q", "-b", "master")
+        _git(proj, "config", "user.name", "t")
+        _git(proj, "config", "user.email", "t@t")
+        _git(proj, "config", "commit.gpgsign", "false")
+        return proj
+
+    def test_init_on_an_engine_with_landing_rules_writes_a_born_clean_baseline_in_its_commit(self):
+        # v0.31.0 (B1 gap): a newborn starts from zero, explicitly — the baseline is
+        # empty and says so; the first landing judges everything it adds. (The clone's
+        # synthetic v0.19.0 is this working tree, so it carries the landing rules.)
+        proj = self.new_project()
+        self.assertIn("artifacts/lint-baseline.json", _git(proj, "ls-files").splitlines())
+        self.assertEqual(len(_git(proj, "log", "--format=%H").splitlines()), 1)
+        base = json.loads((proj / "artifacts" / "lint-baseline.json").read_text())
+        self.assertEqual(base["rules"], {"no-provenance": {}, "no-text-reads": {}, "sizes": {}})
+        self.assertIn("born clean: measured over the whole tree by phasekit init v0.19.0 on",
+                      base["origin"])
+
+    def test_init_over_an_existing_tree_adopts_its_debt(self):
+        proj = self._empty_repo("adopted")
+        (proj / "src").mkdir()
+        (proj / "src" / "mod.py").write_text("# built for AC#12\nx = 1\n")
+        _git(proj, "add", "-A")
+        _git(proj, "commit", "-qm", "an existing tree")
+        r = self.cli(proj, "init", "docs-only", "--pin", "v0.19.0", "--no-plugin")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        base = json.loads((proj / "artifacts" / "lint-baseline.json").read_text())
+        self.assertEqual(base["rules"]["no-provenance"], {"src/mod.py": 1})
+        self.assertIn("adopted: measured over the whole tree by phasekit init v0.19.0 on", base["origin"])
+
+    def test_init_on_an_engine_without_landing_rules_writes_no_baseline(self):
+        # review MAJOR 1: a baseline the pinned engine never maintains would turn the
+        # debt added under it into "growth" at the first landing after a later upgrade;
+        # none is written, and that upgrade adopts the tree.
+        self.strip_landing_rules("v0.19.0")
+        proj = self._empty_repo("old")
+        r = self.cli(proj, "init", "docs-only", "--pin", "v0.19.0", "--no-plugin")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("v0.19.0 has no landing rules; no baseline is written", r.stdout)
+        self.assertNotIn("artifacts/lint-baseline.json", _git(proj, "ls-files").splitlines())
+        self.assertFalse((proj / "artifacts" / "lint-baseline.json").exists())
 
 
 class HostLoopPinned(EngineFixture):
@@ -611,6 +667,53 @@ class Upgrade(EngineFixture):
         self.assertEqual((proj / ".phasekit-version").read_text().strip(), "v0.19.0")
         self.assertEqual(_git(proj, "status", "--porcelain"), "")
 
+    def _old_project_with_debt(self):
+        """A project pinned to an engine WITHOUT landing rules (v0.19.0 stripped of its
+        checker, as a pre-v0.30.0 release is), so init wrote no baseline, and that
+        gathered debt under it."""
+        self.strip_landing_rules("v0.19.0")
+        proj = self.new_project()
+        self.assertFalse((proj / "artifacts" / "lint-baseline.json").exists())
+        (proj / "src").mkdir(exist_ok=True)
+        (proj / "src" / "mod.py").write_text("# AC#3\nx = 1\n")
+        _git(proj, "add", "-A")
+        _git(proj, "commit", "-qm", "some debt under an engine without landing rules")
+        return proj, _git(proj, "rev-parse", "HEAD")
+
+    def test_a_pin_bump_onto_the_landing_rules_adopts_the_trees_debt_in_its_commit(self):
+        # v0.31.0 (B1 gap): the new engine judges a baseline-less project as a newborn,
+        # so the upgrade adopts the standing debt in its own commit, with an origin.
+        proj, base = self._old_project_with_debt()
+        r = self.cli(proj, "upgrade", "--to", "v0.19.1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(_git(proj, "diff", "--name-only", base, "HEAD").splitlines()),
+                         {".phasekit-version", "artifacts/lint-baseline.json"})
+        self.assertEqual(len(_git(proj, "log", "--format=%H", f"{base}..HEAD").splitlines()), 1)
+        baseline = json.loads(_git(proj, "show", "HEAD:artifacts/lint-baseline.json"))
+        self.assertEqual(baseline["rules"]["no-provenance"], {"src/mod.py": 1})
+        self.assertIn("adopted: measured over the whole tree by phasekit upgrade v0.19.0 -> v0.19.1 on",
+                      baseline["origin"])
+        self.assertIn("written (adopted)", r.stdout)
+
+    def test_a_pin_bump_between_engines_without_landing_rules_writes_nothing(self):
+        proj, base = self._old_project_with_debt()
+        self.strip_landing_rules("v0.19.1")
+        r = self.cli(proj, "upgrade", "--to", "v0.19.1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(_git(proj, "diff", "--name-only", base, "HEAD"), ".phasekit-version")
+        self.assertIn("has no landing rules; no baseline is written", r.stdout)
+
+    def test_a_red_gate_leaves_no_adopted_baseline_behind(self):
+        proj, _ = self._old_project_with_debt()
+        (proj / "docs" / "SPEC.md").write_text("[broken](nowhere.md)\n")
+        _git(proj, "commit", "-qam", "a broken link the docs gate refuses")
+        base = _git(proj, "rev-parse", "HEAD")
+        r = self.cli(proj, "upgrade", "--to", "v0.19.1")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(_git(proj, "rev-parse", "HEAD"), base)
+        self.assertFalse((proj / "artifacts" / "lint-baseline.json").exists())
+        self.assertEqual(_git(proj, "status", "--porcelain"), "")
+
     def test_the_gate_sees_the_new_engines_contract_as_PHASEKIT_CONTRACT(self):
         """v0.19.2: the pin bump's gate reads the declared surface by the
         exported path — the NEW engine's — on the host and in the runner."""
@@ -689,9 +792,13 @@ class Migrate(EngineFixture):
         self.assertEqual(removed - {p for p in before if p.startswith(".scaffold/")}, scaffold)
         self.assertFalse(any(p.startswith(".scaffold/") for p in after))
         self.assertFalse((proj / ".scaffold").exists())
-        self.assertEqual(set(after) - set(before), {".phasekit-version"})
+        self.assertEqual(set(after) - set(before), {".phasekit-version", "artifacts/lint-baseline.json"})
         own = _git(self.clone, "describe", "--tags")   # migrate pins the CLI's own release
         self.assertEqual(after[".phasekit-version"], (own + "\n").encode())
+        # v0.31.0: the tree's standing debt is adopted as the baseline, with an origin
+        base = json.loads(after["artifacts/lint-baseline.json"])
+        self.assertIn(f"measured over the whole tree by phasekit migrate {own} on", base["origin"])
+        self.assertEqual(set(base["rules"]), {"no-provenance", "no-text-reads", "sizes"})
         for p in set(before) & set(after):
             if p == ".claude/settings.json":
                 old, new = json.loads(before[p]), json.loads(after[p])
@@ -707,6 +814,23 @@ class Migrate(EngineFixture):
         self.assertEqual(self.snapshot(proj), after)
         # and the result is a clean pinned project
         self.assertEqual(self.cli(proj, "check").returncode, 0)
+
+    def test_a_vendored_upgrade_adopts_the_trees_debt_and_commits_it(self):
+        # review MAJOR 3 (v0.31.0): a vendored project that gains the checker with its
+        # upgrade has no baseline; the CLI adopts the standing debt and commits it.
+        proj = self.vendored()
+        (proj / "src").mkdir()
+        (proj / "src" / "mod.py").write_text("# AC#7\nx = 1\n")
+        _git(proj, "add", "-A")
+        _git(proj, "commit", "-qm", "debt under v0.18.8")
+        r = self.cli(proj, "upgrade", "--yes", timeout=900)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("adopted the tree's standing debt", r.stderr)
+        self.assertEqual(_git(proj, "status", "--porcelain"), "")
+        base = json.loads(_git(proj, "show", "HEAD:artifacts/lint-baseline.json"))
+        self.assertEqual(base["rules"]["no-provenance"], {"src/mod.py": 1})
+        self.assertIn("by phasekit upgrade (vendored) on", base["origin"])
+        self.assertIn("adopt the landing rules' baseline", _git(proj, "log", "-1", "--format=%s"))
 
     def test_the_projects_own_hooks_are_kept(self):
         proj = self.vendored()

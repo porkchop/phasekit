@@ -6,7 +6,8 @@ on-ramp pointer.
 Pinned against the shipped loop run whole in a scratch repo with a stub model
 (the boundary-state harness):
   * the first verdict landing writes artifacts/lint-baseline.json over the whole
-    tree, judges nothing, and commits it with the landing; a later landing whose
+    tree ONLY when it is clean (v0.31.0: a newborn is judged whole, from zero; an existing
+    tree's debt is adopted by its on-ramp), and commits it with the landing; a later landing whose
     changed file RAISES a count is REFUSED before the gate through the repair
     channel (label `lint`, the lines named); equal or lower lands and rewrites
     the entry downward; a missing checker WARNs and lands; `phasekit verify`
@@ -31,6 +32,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -123,20 +125,67 @@ class Base(unittest.TestCase):
     def _baseline(self, repo, ref="HEAD"):
         return json.loads(repo.git("show", f"{ref}:{BASELINE}"))
 
+    def _adopt(self, repo, origin="phasekit migrate (the test)"):
+        """The on-ramps' door (v0.31.0): the tree's standing debt becomes the baseline,
+        committed — a newborn's debt would refuse its first landing."""
+        r = subprocess.run([sys.executable, str(TOOL), "baseline", "--write", "--origin", origin,
+                            "--repo", str(repo.repo)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        repo.git("add", "--", BASELINE)
+        repo.git("commit", "-qm", "adopted baseline")
+
 
 class LintAtLanding(Base):
-    def test_the_first_landing_writes_the_baseline_judges_nothing_and_commits_it(self):
+    def test_a_newborns_first_landing_is_refused_for_every_violation_in_the_tree(self):
+        # v0.31.0 (B1 gap): no baseline = a newborn judged from zero. v0.30.0 wrote the
+        # baseline over whatever the first landing built and judged nothing (bed run c4
+        # kept a text-reading test for ever).
         repo = self._repo()
+        repo.write("tests/test_shell.py", "html = open('src/index.html').read()\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "a text-reading test born with the project")
+        head = repo.git("rev-parse", "HEAD")
         repo.scenario(approval(["# built for AC#12 in iteration 3", "x = 1"]))
+        rec, out = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}), "lint", fresh=head)
+        self.assertIn("src/mod.py: no-provenance — 1 line(s), up from 0", out)
+        self.assertIn("tests/test_shell.py:1: no-text-reads", out,
+                      "the whole tree is judged, not only this landing's paths")
+        self.assertIn("a newborn whose whole tree is judged from zero", rec["log_tail"])
+        self.assertNotIn(BASELINE, repo.git("ls-files", "artifacts"), "nothing written")
+        self.assertEqual(repo.verify_calls(), 0, "refused before the gate runs")
+
+    def test_a_clean_newborns_first_landing_writes_the_baseline_born_clean_and_commits_it(self):
+        repo = self._repo()
+        repo.scenario(approval(["x = 1"]))
         out = self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
-        self.assertIn("written: the first landing on this engine records every count", out)
+        self.assertIn("written: born clean", out)
         self.assertIn(BASELINE, repo.git("ls-files", "artifacts"))
         base = self._baseline(repo)
-        self.assertEqual(base["rules"]["no-provenance"], {"src/mod.py": 1})
+        self.assertEqual(base["rules"], {"no-provenance": {}, "no-text-reads": {}, "sizes": {}})
+        self.assertIn("born clean: written by the first landing on", base["origin"])
         self.assertEqual(repo.verify_calls(), 1)
+
+    def test_an_adopted_trees_debt_lands_and_its_origin_is_kept(self):
+        repo = self._repo()
+        repo.write("src/old.py", "# AC#1\n# AC#2\n")
+        repo.write("tests/test_old.py", "body = open('src/old.py').read()\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "an existing tree with debt")
+        self._adopt(repo, origin="phasekit upgrade v0.30.0 -> v0.31.0")
+        repo.scenario(approval(["x = 1"]))
+        self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
+        base = self._baseline(repo)
+        self.assertEqual(base["rules"]["no-provenance"], {"src/old.py": 2})
+        self.assertEqual(base["rules"]["no-text-reads"], {"tests/test_old.py": 1})
+        self.assertIn("adopted: measured over the whole tree by phasekit upgrade v0.30.0 -> v0.31.0",
+                      base["origin"])
 
     def test_a_rise_in_a_changed_file_is_refused_before_the_gate_naming_the_lines(self):
         repo = self._repo()
+        repo.write("src/mod.py", "# AC#1\nx = 0\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "debt")
+        self._adopt(repo)
         repo.scenario(approval(["# AC#1", "x = 1"]))
         self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         repo.reset_stub()
@@ -153,6 +202,10 @@ class LintAtLanding(Base):
 
     def test_the_repair_turn_lands_and_a_lower_count_rewrites_the_baseline_downward(self):
         repo = self._repo()
+        repo.write("src/mod.py", "# AC#1\n# AC#2\nx = 0\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "debt")
+        self._adopt(repo)
         repo.scenario(approval(["# AC#1", "# AC#2", "x = 1"]))
         self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         repo.reset_stub()
@@ -172,6 +225,7 @@ class LintAtLanding(Base):
         repo.write("src/old.py", "# AC#1\n# AC#2\n")
         repo.git("add", "-A")
         repo.git("commit", "-qm", "old debt")
+        self._adopt(repo)
         repo.scenario(approval(["x = 1"]))
         self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         repo.reset_stub()
@@ -249,6 +303,10 @@ class LintAtLanding(Base):
         # review MAJOR 3: a baseline rewritten (a shrinking file) at a landing
         # that another file's growth then refuses must not stay dirty/staged.
         repo = self._repo()
+        repo.write("src/mod.py", "# AC#1\n# AC#2\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "debt")
+        self._adopt(repo)
         repo.scenario(approval(["# AC#1", "# AC#2"]))
         self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         repo.reset_stub()
@@ -278,10 +336,47 @@ class LintAtLanding(Base):
         # staged tree, and that is what must match: the landing rewrites the
         # same bytes and reports no first-landing write.
         repo.scenario(":\n")
-        out = self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
-        self.assertNotIn("written: the first landing", out)
+        self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
+        # v0.31.0: the landing judges HEAD's copy (none yet), re-derives the same
+        # bytes and commits them — the staged tree verify memoised is the one landed.
         self.assertEqual(repo.git("show", f"HEAD:{BASELINE}") + "\n", written,
                          "the landing committed the bytes verify staged")
+
+    def test_a_baseline_planted_in_the_working_tree_does_not_adopt_a_newborn(self):
+        # review MAJOR 2 (v0.31.0): the loop judges HEAD's baseline. A file written into
+        # the working tree by a session (or anyone) before the first landing is removed
+        # before the checker runs, and the newborn is refused for its violations.
+        repo = self._repo()
+        repo.write("tests/test_shell.py", "html = open('src/index.html').read()\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "a text-reading test born with the project")
+        head = repo.git("rev-parse", "HEAD")
+        planted = subprocess.run([sys.executable, str(TOOL), "baseline", "--write", "--origin",
+                                  "phasekit init v9.9.9", "--repo", str(repo.repo)],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(planted.returncode, 0, planted.stdout + planted.stderr)
+        self.assertTrue((repo.repo / BASELINE).exists())
+        repo.scenario(approval(["x = 1"]))
+        rec, out = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}), "lint", fresh=head)
+        self.assertIn("tests/test_shell.py:1: no-text-reads", out)
+        self.assertFalse((repo.repo / BASELINE).exists(), "the planted file is gone")
+        self.assertNotIn(BASELINE, repo.git("ls-files", "artifacts"))
+
+    def test_a_baseline_edited_in_the_working_tree_is_judged_as_heads_copy(self):
+        repo = self._repo()
+        repo.write("src/mod.py", "# AC#1\nx = 0\n")
+        repo.git("add", "-A")
+        repo.git("commit", "-qm", "debt")
+        self._adopt(repo)
+        head = repo.git("rev-parse", "HEAD")
+        # a hand edit raising the allowance to 3 must not let a rise through
+        base = json.loads((repo.repo / BASELINE).read_text())
+        base["rules"]["no-provenance"]["src/mod.py"] = 3
+        (repo.repo / BASELINE).write_text(json.dumps(base) + "\n")
+        repo.scenario(approval(["# AC#1", "# AC#2", "x = 1"]))
+        rec, out = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}), "lint", fresh=head)
+        self.assertIn("src/mod.py: no-provenance — 2 line(s), up from 1", out)
+        self.assertEqual(self._baseline(repo)["rules"]["no-provenance"], {"src/mod.py": 1})
 
     def test_the_lint_refusal_follows_every_other_shape_check_and_precedes_the_gate(self):
         src = H.LOOP_SCRIPT.read_text()
@@ -513,6 +608,26 @@ class OnRampPointer(unittest.TestCase):
             self.assertIn(f"phasekit {verb}: this creates a VENDORED project (legacy)", r.stderr)
             self.assertIn("phasekit init", r.stderr)
             self.assertNotEqual(r.returncode, 0, "the unknown profile still refuses after the notice")
+
+    def test_bootstrap_adopts_the_trees_debt_as_the_baseline(self):
+        # v0.31.0 (B1 gap): the vendored on-ramp writes the baseline over the tree as it
+        # stands (the vendored checker measures it), so the first landing judges growth.
+        d = Path(tempfile.mkdtemp(prefix="pk-onramp-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(d)]))
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (d / "src").mkdir()
+        (d / "src" / "mod.py").write_text("# AC#1\nx = 1\n")
+        r = subprocess.run(["bash", str(CLI), "bootstrap", "docs-only"], capture_output=True,
+                           text=True, timeout=300, cwd=d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("written (adopted)", r.stdout)
+        base = json.loads((d / BASELINE).read_text())
+        self.assertEqual(base["rules"]["no-provenance"], {"src/mod.py": 1})
+        self.assertIn("adopted: measured over the whole tree by phasekit bootstrap on", base["origin"])
+        r2 = subprocess.run(["bash", str(CLI), "bootstrap", "docs-only"], capture_output=True,
+                            text=True, timeout=300, cwd=d)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertNotIn("written", r2.stdout, "a baseline that exists is kept")
 
     def test_only_the_two_legacy_verbs_carry_the_notice(self):
         src = CLI.read_text()

@@ -54,23 +54,38 @@ tests test (those that exist).
 
 GROWTH ONLY, PER FILE
 ---------------------
-With no baseline on disk the checker writes one over the whole tree and reports
-nothing (`--update`; without it, it says a baseline would be written). With a
-baseline, only the paths named by `--paths` are judged: a count above the
+With a baseline, only the paths named by `--paths` are judged: a count above the
 baseline's is a finding (the file's lines are listed); a count at or below it
 passes, and `--update` rewrites that file's entry downward (a deleted file's
 entry goes). Paths not named are not judged and not rewritten. A new file starts
 from 0.
 
+A NEWBORN STARTS FROM ZERO; AN EXISTING TREE IS ADOPTED (v0.31.0)
+-----------------------------------------------------------------
+With no baseline on disk the project is a NEWBORN: `check` judges the WHOLE tree
+against an empty baseline, whatever `--paths` says, so every violation is a
+finding (a module already over its size limit is a crossing from zero), and a
+green `--update` writes the empty baseline with `origin: born clean`. (v0.30.0 wrote the first
+baseline over the tree and judged nothing, which grandfathered whatever a
+from-zero project's first landing built: bed run c4 kept a text-reading test
+for ever.) An EXISTING tree with debt is adopted deliberately by its on-ramp —
+`phasekit init`, `migrate`, `upgrade`, the vendored `bootstrap`/`adopt` — which
+runs `baseline --write --origin TEXT`: the counts as they stand become the
+baseline, and `origin` records who adopted it and when. `--write` refuses to
+replace a baseline that exists (`--force`): a rewritten baseline is a growth the
+next landing would measure from.
+
 Usage:
   python3 scripts/phasekit-lint.py check --repo DIR [--paths FILE|-] [--iteration N]
                                           [--record FILE]... [--update] [--json]
   python3 scripts/phasekit-lint.py baseline --repo DIR [--json]
+  python3 scripts/phasekit-lint.py baseline --repo DIR --write [--origin TEXT] [--force]
 
 Exit codes:
   0  `check`: no new violation in the judged paths (the baseline was written or
      updated when --update was given); `baseline`: printed or written
-  2  usage error (argparse)
+  2  usage error (argparse); `baseline --write` over a baseline that exists
+     without --force
   3  `check`: findings — one `path:line: rule — detail` per line on stdout
      (`--json`: in `findings`); nothing was written
   5  could not complete: the repo path is not a directory, the baseline or a
@@ -86,7 +101,9 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 EXIT_OK = 0
@@ -215,8 +232,24 @@ def read_lines(path: Path) -> list[str] | None:
 
 
 def tracked_or_present(repo: Path) -> list[str]:
-    """Every file under the repo, relative, excluding .git and exempt paths."""
+    """Every file the project owns, relative, excluding exempt paths: in a git
+    repository the tracked files plus the untracked ones .gitignore does not
+    ignore (a gitignored build product under a code root is not the project's
+    code — a newborn judged over it could never land); elsewhere, a walk."""
     out: list[str] = []
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others",
+                            "--exclude-standard"], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is not None and r.returncode == 0:
+        for raw in r.stdout.split(b"\0"):
+            if not raw:
+                continue
+            rel = raw.decode("utf-8", "surrogateescape")
+            if not is_exempt(rel) and (repo / rel).is_file():
+                out.append(rel)
+        return sorted(set(out))
     for root, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv")]
         for f in files:
@@ -300,6 +333,11 @@ def phases_sections(lines: list[str]) -> dict[str, int]:
 
 def measure_file(repo: Path, rel: str) -> dict:
     """Every rule's measure for one file: counts and the lines behind them."""
+    if not (is_code_file(rel) or is_doc_file(rel) or rel == PHASES_REL):
+        # Not a file any rule reads: present or not, nothing to measure — and
+        # nothing to load (a newborn is judged over the whole tree at every
+        # landing attempt; data and build directories must not be read for it).
+        return {"present": (repo / rel).is_file()}
     lines = read_lines(repo / rel)
     out: dict = {"present": lines is not None}
     if lines is None:
@@ -370,14 +408,18 @@ def read_baseline(path: Path) -> dict | None:
                                if isinstance(v, (int, float))}
     aliases = data.get("aliases") or []
     base["aliases"] = [a for a in aliases if isinstance(a, dict)]
+    origin = data.get("origin")
+    base["origin"] = origin if isinstance(origin, str) and origin else None
     return base
 
 
 def write_baseline(path: Path, base: dict) -> None:
-    out = {"schema": SCHEMA, "note": base["note"],
-           "rules": {r: dict(sorted(base["rules"][r].items()))
-                     for r in ("no-provenance", "no-text-reads", "sizes")},
-           "aliases": sorted(base["aliases"], key=lambda a: (str(a.get("in")), str(a.get("name"))))}
+    out: dict = {"schema": SCHEMA, "note": base["note"]}
+    if base.get("origin"):
+        out["origin"] = base["origin"]  # v0.31.0: who wrote the first baseline, and when
+    out["rules"] = {r: dict(sorted(base["rules"][r].items()))
+                    for r in ("no-provenance", "no-text-reads", "sizes")}
+    out["aliases"] = sorted(base["aliases"], key=lambda a: (str(a.get("in")), str(a.get("name"))))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -513,13 +555,16 @@ def read_paths(spec: str | None) -> list[str] | None:
 
 
 def judge(repo: Path, base: dict, paths: list[str], iteration: int | None,
-          declared: list[dict]) -> tuple[list[str], list[str], dict]:
-    """Findings, notes, and the baseline as it would be rewritten for the judged paths."""
+          declared: list[dict],
+          since: str = "at the last landing") -> tuple[list[str], list[str], dict]:
+    """Findings, notes, and the baseline as it would be rewritten for the judged paths.
+    `since` names what the baseline's count is ("at the last landing"; a newborn's
+    "for a newborn, judged from zero")."""
     findings: list[str] = []
     notes: list[str] = []
-    next_base = {"note": base["note"], "rules": {r: dict(base["rules"][r])
-                                                 for r in ("no-provenance", "no-text-reads",
-                                                           "sizes")},
+    next_base = {"note": base["note"], "origin": base.get("origin"),
+                 "rules": {r: dict(base["rules"][r])
+                           for r in ("no-provenance", "no-text-reads", "sizes")},
                  "aliases": list(base["aliases"])}
     detected: list[dict] = []
     judged: set[str] = set()
@@ -541,8 +586,8 @@ def judge(repo: Path, base: dict, paths: list[str], iteration: int | None,
             hits = m.get(rule) or []
             before = base["rules"][rule].get(rel, 0)
             if len(hits) > before:
-                findings.append(f"{rel}: {rule} — {len(hits)} line(s), up from {before} at the "
-                                "last landing; the lines:")
+                findings.append(f"{rel}: {rule} — {len(hits)} line(s), up from {before} {since}; "
+                                "the lines:")
                 findings.extend(f"{rel}:{i}: {rule} — {ln.strip()[:120]}" for i, ln in hits)
             elif hits:
                 next_base["rules"][rule][rel] = len(hits)
@@ -559,7 +604,7 @@ def judge(repo: Path, base: dict, paths: list[str], iteration: int | None,
             if n > limit and before <= limit:
                 shown = key.replace("#", " section `", 1) + ("`" if "#" in key else "")
                 findings.append(f"{rel}: sizes — {shown} is {n} {unit} (limit {limit}), up from "
-                                f"{before or 'under the limit'} at the last landing; split it, or "
+                                f"{before or 'under the limit'} {since}; split it, or "
                                 "move what does not belong")
             elif n > limit:
                 next_base["rules"]["sizes"][key] = n
@@ -592,17 +637,26 @@ def cmd_check(args) -> int:
         record_findings.extend(bad)
     iteration = _int_or_none(args.iteration) if args.iteration is not None else None
     if base is None:
-        if record_findings:
-            return _emit(args, record_findings, [], written=False)
+        # v0.31.0 (B1 gap): no baseline means a NEWBORN — the whole tree is judged
+        # against an empty baseline, whatever --paths says, so every violation is a
+        # finding (a module already over its size limit is a crossing from zero);
+        # a green --update writes the empty baseline with origin "born clean". An
+        # existing tree is adopted by its on-ramp (`baseline --write`), never here.
+        newborn = (f"no {BASELINE_REL} yet: a newborn — the whole tree is judged against an "
+                   "empty baseline, every violation refuses")
+        findings, notes, next_base = judge(repo, empty_baseline(), tracked_or_present(repo),
+                                           iteration, declared,
+                                           since="for a newborn (judged from zero)")
+        findings = record_findings + findings
+        if findings:
+            return _emit(args, findings, [newborn], written=False)
         if args.update:
-            new = full_baseline(repo)
-            merge_aliases(new, declared, [])
-            write_baseline(base_path, new)
-            return _emit(args, [], [f"{BASELINE_REL} written: the first landing on this engine "
-                                     "records every count as the baseline; nothing is judged"],
-                         written=True)
-        return _emit(args, [], [f"no {BASELINE_REL} yet: the next landing writes it over the "
-                                 "whole tree and judges nothing"], written=False)
+            next_base["origin"] = (f"born clean: written by the first landing on {_today()}; "
+                                   "the tree carried no violation")
+            write_baseline(base_path, next_base)
+            return _emit(args, [], [f"{BASELINE_REL} written: born clean — the first landing "
+                                     "found no violation in the tree"], written=True)
+        return _emit(args, [], [newborn + "; the first green landing writes it"], written=False)
     paths = read_paths(args.paths)
     if paths is None:
         paths = tracked_or_present(repo)
@@ -629,16 +683,43 @@ def _emit(args, findings: list[str], notes: list[str], written: bool) -> int:
     return EXIT_FINDINGS if findings else EXIT_OK
 
 
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
 def cmd_baseline(args) -> int:
     repo = _repo(args.repo)
     base = full_baseline(repo)
+    counts = {rule: (len(base["rules"][rule]), sum(base["rules"][rule].values()))
+              for rule in ("no-provenance", "no-text-reads", "sizes")}
+    if args.write:
+        # v0.31.0: the on-ramps' door — an existing tree is ADOPTED: its counts as
+        # they stand become the baseline, and `origin` says who and when. A tree
+        # that measures empty is born clean (phasekit init over a fresh project).
+        base_path = repo / BASELINE_REL
+        if base_path.exists() and not args.force:
+            print(f"phasekit lint: {BASELINE_REL} exists; --write replaces it only with --force "
+                  "(a rewritten baseline is a growth the next landing would measure from)",
+                  file=sys.stderr)
+            return EXIT_USAGE
+        who = args.origin or "phasekit lint baseline --write"
+        total = sum(n for _, n in counts.values())
+        kind = "born clean" if total == 0 else "adopted"
+        base["origin"] = f"{kind}: measured over the whole tree by {who} on {_today()}"
+        write_baseline(base_path, base)
+        if args.json:
+            print(json.dumps(base, indent=2))
+        else:
+            summary = "; ".join(f"{rule} {files} file(s), {n} total" for rule, (files, n)
+                                in counts.items())
+            print(f"phasekit lint: {BASELINE_REL} written ({kind}) — {summary}; origin: "
+                  f"{base['origin']}")
+        return EXIT_OK
     if args.json:
         print(json.dumps(base, indent=2))
     else:
-        for rule in ("no-provenance", "no-text-reads", "sizes"):
-            entries = base["rules"][rule]
-            total = sum(entries.values())
-            print(f"{rule}: {len(entries)} file(s), {total} total")
+        for rule, (files, n) in counts.items():
+            print(f"{rule}: {files} file(s), {n} total")
     return EXIT_OK
 
 
@@ -679,9 +760,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--update", action="store_true",
                    help="write the baseline (first run) or rewrite the judged entries downward")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
-    b = sub.add_parser("baseline", help="measure the whole tree (prints; never writes)")
+    b = sub.add_parser("baseline", help="measure the whole tree (prints; --write adopts it)")
     b.add_argument("--repo", default=".", help="project root (default: .)")
     b.add_argument("--json", action="store_true", help="print the baseline as JSON")
+    b.add_argument("--write", action="store_true",
+                   help="ADOPT the tree: write the measured counts as the baseline, with an origin")
+    b.add_argument("--origin", metavar="TEXT",
+                   help="with --write: who adopts (an on-ramp's name; default: this command)")
+    b.add_argument("--force", action="store_true",
+                   help="with --write: replace a baseline that exists")
     return parser
 
 

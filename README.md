@@ -114,7 +114,7 @@ phasekit land --in-runner --json                 # LAND a stranded verdict artif
 phasekit scope [--phase P]       # what this iteration (or one phase) changed, from its base and evidence
 phasekit facts [--json]          # the facts phasekit declares for downstream tests
 phasekit tests [--json]          # test-suite hygiene: tier time vs budget, waiting/slowest files, criterion-named suites (`tests measure`: per-file runs, nightly)
-phasekit lint check|baseline     # the landing rules (v0.30.0): new provenance citations, text-reading tests, expired aliases, size growth, judged against artifacts/lint-baseline.json
+phasekit lint check|baseline [--write --origin TEXT]   # the landing rules (v0.30.0): new provenance citations, text-reading tests, expired aliases, size growth, judged against artifacts/lint-baseline.json; no baseline = a newborn judged from zero, `baseline --write` adopts an existing tree (v0.31.0)
 phasekit contracts check|refresh|status   # the cross-project contracts checker
 phasekit engines install|list|path [TAG]  # the engine store
 phasekit plugin install|status   # the Claude Code plugin

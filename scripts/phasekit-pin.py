@@ -54,6 +54,7 @@ fetched). land-runner: 0 landed, 3 nothing to land, 4 failed, 5 not run, 7 refus
 """
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -507,6 +508,59 @@ def report_gate(result, what):
     return False
 
 
+# --- the landing rules' baseline (v0.31.0, B1 gap) ----------------------------------
+# The checker judges a project with NO artifacts/lint-baseline.json as a newborn:
+# the whole tree against an empty baseline, every violation refusing the first
+# landing. So an EXISTING tree is adopted by its on-ramp — here, deliberately, the
+# counts as they stand, with an `origin` saying which on-ramp and when — and a
+# fresh tree measures empty ("born clean").
+
+BASELINE_REL = "artifacts/lint-baseline.json"
+
+
+def lint_tool_for(engine):
+    """The checker that writes an adopted baseline for a project pinned to ENGINE:
+    None when the engine has no landing rules at all (before v0.30.0 — a baseline
+    written now would never be maintained, and would turn the debt added under
+    that engine into "growth" at the first landing after a later upgrade; so none
+    is written and that upgrade adopts); the engine's own checker when it has the
+    adoption door (v0.31.0+); else this phasekit's (a v0.30.x engine maintains the
+    file but cannot write one from the tree)."""
+    own = Path(engine) / "scripts" / "phasekit-lint.py"
+    if not own.is_file():
+        return None
+    try:
+        if "--write" in own.read_text(encoding="utf-8"):
+            return own
+    except OSError:
+        pass
+    mine = ENGINE / "scripts" / "phasekit-lint.py"
+    return mine if mine.is_file() else None
+
+
+def write_lint_baseline(root, engine, origin):
+    """Write the baseline over the tree as it stands when the project has none.
+    Returns the written path (relative) or None (one exists, or the engine has no
+    landing rules)."""
+    if (root / BASELINE_REL).exists():
+        return None
+    tool = lint_tool_for(engine)
+    if tool is None:
+        say(f"  note: {Path(engine).name} has no landing rules; no baseline is written "
+            "(the upgrade that brings them adopts the tree then)")
+        return None
+    r = subprocess.run([sys.executable, str(tool), "baseline", "--write", "--origin", origin,
+                        "--repo", str(root)], capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = ((r.stderr or r.stdout).strip().splitlines() or ["(no output)"])[-1]
+        raise PinError(f"the landing rules' baseline could not be written: {tail}")
+    say("  " + (r.stdout.strip().replace("phasekit lint: ", "", 1) or f"wrote: {BASELINE_REL}"))
+    if _git(root, "check-ignore", "-q", "--", BASELINE_REL).returncode == 0:
+        warn(f"  WARNING: {BASELINE_REL} is ignored by .gitignore — it cannot ride this commit, "
+             "and a fresh clone is judged as a newborn; track it")
+    return BASELINE_REL
+
+
 # --- commits -------------------------------------------------------------------
 
 def _changed_paths(root):
@@ -955,6 +1009,18 @@ def cmd_init(args):
     if gi:
         written.append(gi)
         say(f"  wrote: {gi} (+ {EVIDENCE_IGNORE_LINE})")
+    # v0.31.0 (B1 gap): the landing rules' baseline, measured now — empty for a
+    # fresh project (born clean), the standing counts for a repository init
+    # adopts — so the first landing judges only what it adds.
+    try:
+        b = write_lint_baseline(root, engine, f"phasekit init {tag}")
+    except PinError as exc:
+        warn(f"phasekit init: {exc}; the project is initialised without it — run "
+             "`phasekit lint baseline --write --origin 'phasekit init'` and commit before the "
+             "first landing, or it is judged as a newborn")
+        b = None
+    if b:
+        written.append(b)
     sha = None
     if not args.no_commit:
         sha = commit_exactly(root, written, f"{INIT_SUBJECT} {tag} ({args.profile})")
@@ -1118,9 +1184,17 @@ def cmd_migrate(args):
     if not index_path.is_absolute():
         index_path = root / index_path
     index_bytes = index_path.read_bytes() if index_path.is_file() else None
+    had_baseline = (root / BASELINE_REL).exists()
+    had_artifacts = (root / "artifacts").is_dir()
 
     def restore():
         reset = _git(root, "reset", "-q", "--", ".")
+        if not had_baseline:
+            with contextlib.suppress(FileNotFoundError):
+                (root / BASELINE_REL).unlink()
+            if not had_artifacts:
+                with contextlib.suppress(OSError):
+                    (root / "artifacts").rmdir()
         if index_bytes is not None:
             try:
                 index_path.write_bytes(index_bytes)
@@ -1150,7 +1224,11 @@ def cmd_migrate(args):
         if settings_changed:
             (root / ".claude" / "settings.json").write_text(dump_settings(after), encoding="utf-8")
         (root / PIN_FILE).write_text(tag + "\n", encoding="utf-8")
-        paths = sorted(set(to_remove) | {".scaffold", PIN_FILE}
+        # v0.31.0 (B1 gap): the tree's standing debt becomes its baseline now,
+        # with an origin — never grandfathered by the first landing (a SPEC-only
+        # tree measures empty, so a from-zero project is judged from zero).
+        b = write_lint_baseline(root, engine, f"phasekit migrate {tag}")
+        paths = sorted(set(to_remove) | {".scaffold", PIN_FILE} | ({b} if b else set())
                        | ({".claude/settings.json"} if settings_changed else set()))
         # .scaffold/ may hold tracked files the manifest does not list (the
         # manifest itself, a once-tracked lock): stage the directory whole.
@@ -1381,15 +1459,28 @@ def cmd_upgrade(args):
     say(f"phasekit upgrade: {root.name} {old} -> {new} (engine {engine})")
     old_bytes = (root / PIN_FILE).read_bytes()
     (root / PIN_FILE).write_text(new + "\n", encoding="utf-8")
+    wrote = None
+
+    def put_back():
+        (root / PIN_FILE).write_bytes(old_bytes)
+        if wrote:
+            with contextlib.suppress(FileNotFoundError):
+                (root / wrote).unlink()
+
     try:
+        # v0.31.0 (B1 gap): a project the new engine would otherwise judge as a
+        # newborn (no baseline yet) has its standing debt adopted here, in the
+        # pin-bump commit, with an origin.
+        wrote = write_lint_baseline(root, engine, f"phasekit upgrade {old} -> {new}")
         result = run_gate(root, engine)
         if not report_gate(result, "upgrade"):
-            (root / PIN_FILE).write_bytes(old_bytes)
+            put_back()
             warn(f"phasekit upgrade: the pin stays {old}; nothing changed.")
             return EXIT_GATE_RED
-        sha = commit_exactly(root, [PIN_FILE], f"{PIN_SUBJECT} {old} -> {new}")
+        sha = commit_exactly(root, [PIN_FILE] + ([wrote] if wrote else []),
+                             f"{PIN_SUBJECT} {old} -> {new}")
     except BaseException:
-        (root / PIN_FILE).write_bytes(old_bytes)
+        put_back()
         raise
     say(f"phasekit upgrade: done — commit {sha}" + ("" if not args.push else ""))
     if args.push:

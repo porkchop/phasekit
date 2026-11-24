@@ -11,8 +11,9 @@
 #                                 (exit 8 on findings)
 #   phasekit lint check|baseline  (v0.30.0) the landing rules (no-provenance, no-text-reads,
 #                                 alias-expires, sizes) judged on growth only against
-#                                 artifacts/lint-baseline.json; `baseline` measures the tree
-#                                 (see scripts/phasekit-lint.py; the loop alone writes the file)
+#                                 artifacts/lint-baseline.json; `baseline` measures the tree and
+#                                 `baseline --write [--origin TEXT]` adopts it (v0.31.0: the
+#                                 on-ramps' door; a project without one is a newborn, judged whole)
 #   phasekit check-version        is a newer scaffold release available?
 #   phasekit status               current phase state (derived from artifacts)
 #   phasekit channel [name]       show or set the self-update channel (stable|edge|<ref>)
@@ -293,11 +294,12 @@ spec_check_verb() {
 # v0.30.0 (audit B1): `phasekit check` also judges the landing rules of a
 # project that has a baseline (artifacts/lint-baseline.json): every tracked
 # file against it, nothing written; findings in an otherwise clean check are
-# exit 8, as the rules register's. A project without a baseline (no v0.30.0
-# landing yet) is not judged: the first landing writes it.
+# exit 8, as the rules register's. v0.31.0: a project without a baseline is a
+# newborn and is judged whole (the checker's own rule; an older engine's
+# checker says so and exits 0).
 lint_check_verb() {
   local root="$1" crc="$2" dir lrc=0
-  if [[ -z "$root" || "$crc" -eq 6 || ! -e "$root/artifacts/lint-baseline.json" ]]; then
+  if [[ -z "$root" || "$crc" -eq 6 ]]; then
     return 0
   fi
   dir="$(rules_tool_dir "$root" 2>/dev/null)" || dir=""
@@ -307,7 +309,7 @@ lint_check_verb() {
   fi
   "${PHASEKIT_PYTHON:-python3}" "$dir/phasekit-lint.py" check --repo "$root" || lrc=$?
   if [[ "$lrc" -eq 3 ]]; then
-    echo "LINT: the landing rules found violations above their baseline (above); docs/QUALITY_GATES.md \"Landing rules\"" >&2
+    echo "LINT: the landing rules found violations above their baseline (above; a project without a baseline is a newborn and any violation counts); docs/QUALITY_GATES.md \"Landing rules\"" >&2
     SPEC_CHECK_FINDINGS=1
   elif [[ "$lrc" -ne 0 ]]; then
     echo "phasekit check: note — the landing-rules checker could not complete (exit $lrc)" >&2
@@ -324,7 +326,19 @@ case "$verb" in
     # once, on stderr, then run — a notice, never a refusal: a bare clone with
     # no install still has only these.
     echo "phasekit $verb: this creates a VENDORED project (legacy). On a machine with phasekit installed use \`phasekit init [profile]\` instead — it pins the engine outside the repo (docs/INSTALL_LIFECYCLE.md \"phasekit init\"); $verb remains for a bare clone with no install." >&2
-    exec "${ENGINE[@]}" "$PWD" --profile "$profile"
+    "${ENGINE[@]}" "$PWD" --profile "$profile" || exit $?
+    # v0.31.0 (B1 gap): the tree's debt as it stands is its baseline, measured
+    # now by the vendored checker and recorded with an origin — a project with
+    # no baseline is judged as a newborn at its first landing (every violation
+    # refuses), so an adopted tree is adopted here, deliberately.
+    if [[ -f "$PWD/scripts/phasekit-lint.py" && ! -e "$PWD/artifacts/lint-baseline.json" ]]; then
+      if "${PHASEKIT_PYTHON:-python3}" "$PWD/scripts/phasekit-lint.py" baseline --write --origin "phasekit $verb" --repo "$PWD"; then
+        echo "phasekit $verb: commit artifacts/lint-baseline.json with the scaffold — the loop judges HEAD's copy, and a tree without one is a newborn" >&2
+      else
+        echo "phasekit $verb: WARN — the landing rules' baseline was not written; run \`phasekit lint baseline --write\` and commit it before the first landing, or the tree is judged as a newborn" >&2
+      fi
+    fi
+    exit 0
     ;;
   upgrade)
     shift
@@ -333,7 +347,27 @@ case "$verb" in
       require_pin_tool upgrade
       exec "${PIN[@]}" upgrade "$@"
     fi
-    exec "${ENGINE[@]}" --upgrade "$PWD" "$@"
+    "${ENGINE[@]}" --upgrade "$PWD" "$@" || exit $?
+    # v0.31.0 (B1 gap, review MAJOR 3): a vendored project that gains the
+    # v0.30.0+ checker with this upgrade has no baseline, and its first landing
+    # would judge the whole tree as a newborn. Adopt the standing debt now and
+    # commit it (the upgrade committed its own work, so a clean tree is the
+    # normal state here); a dry run writes nothing.
+    if [[ " $* " != *" --dry-run "* && -f "$PWD/scripts/phasekit-lint.py" && ! -e "$PWD/artifacts/lint-baseline.json" ]]; then
+      was_clean=0
+      if git -C "$PWD" rev-parse --verify -q HEAD >/dev/null 2>&1 && [[ -z "$(git -C "$PWD" status --porcelain 2>/dev/null)" ]]; then was_clean=1; fi
+      if "${PHASEKIT_PYTHON:-python3}" "$PWD/scripts/phasekit-lint.py" baseline --write --origin "phasekit upgrade (vendored)" --repo "$PWD"; then
+        if [[ "$was_clean" == 1 ]] && git -C "$PWD" add -- artifacts/lint-baseline.json 2>/dev/null \
+             && git -C "$PWD" commit -q -m "chore(phasekit): adopt the landing rules' baseline (vendored upgrade)" -- artifacts/lint-baseline.json 2>/dev/null; then
+          echo "phasekit upgrade: adopted the tree's standing debt as artifacts/lint-baseline.json (committed)" >&2
+        else
+          echo "phasekit upgrade: artifacts/lint-baseline.json written, NOT committed (the tree was not clean, or git refused) — commit it before the first landing, or the tree is judged as a newborn" >&2
+        fi
+      else
+        echo "phasekit upgrade: WARN — the landing rules' baseline was not written; run \`phasekit lint baseline --write\` and commit it before the first landing" >&2
+      fi
+    fi
+    exit 0
     ;;
   check)
     # v0.26.0: after the layout's own check, the project rules register
@@ -536,7 +570,8 @@ elif d.get("invalid"):
     # v0.30.0 (audit B1): the landing rules — `phasekit lint check [--paths F]
     # [--iteration N] [--record F]... [--json]` judges on growth only against
     # artifacts/lint-baseline.json and writes nothing (the loop alone passes
-    # --update, at a landing); `phasekit lint baseline` measures the tree.
+    # --update, at a landing); `phasekit lint baseline` measures the tree and
+    # (v0.31.0) `baseline --write [--origin TEXT]` adopts it — the on-ramps' door.
     # Run from the project's engine (pinned: its pin's, as `rules`), against
     # the project root, not the working directory.
     shift
