@@ -2174,11 +2174,12 @@ _commit_from_artifact() {
   # refused (the generated matrix caught exactly that).
   prepare_verdicts_for_landing
 
-  local kind="update" msg
+  local kind="update" msg trailer_kind
   case "$(basename "$file")" in
     phase-approval.json) kind="phase" ;;
     project-complete.json) kind="completion" ;;
   esac
+  trailer_kind="$kind"
   msg="$(jq -r '.suggested_commit_message // empty' "$file")"
   if [[ -z "$msg" && "$kind" != update ]]; then
     # No message: the record's own summary says more than a generic chore.
@@ -2219,6 +2220,17 @@ Make them stageable (an empty or nested repository: remove its .git or move it o
   else
     # v0.29.0 (review B2): a checkpoint never carries a ledger with findings.
     keep_bad_ledger_out
+    # v0.32.0 (audit B9): a checkpoint at or past the phase bound is refused
+    # until it carries a re-plan (phase_bound_refusals); a re-plan lands with
+    # its own trailer kind so the counters restart there.
+    local pb_bad
+    pb_bad="$(phase_bound_refusals "$file")"
+    if [[ -n "$pb_bad" ]]; then
+      record_phase_bound_refusal "$pb_bad"
+      unstage_verdicts_after_refusal
+      return 1
+    fi
+    if has_replan "$file"; then trailer_kind="replan"; fi
   fi
 
   # Substantive-change gate. A blocked or stalled iteration must still write
@@ -2344,7 +2356,7 @@ The commit gates that run after the verify gate refused the staged work. Fix wha
   local pre_commit_head cm_err
   pre_commit_head="$(git rev-parse -q --verify HEAD 2>/dev/null)" || pre_commit_head=""
   cm_err="$(mktemp)"
-  if ! git commit -m "$msg" -m "$(phasekit_trailers "$kind" "$file")" 2>"$cm_err"; then
+  if ! git commit -m "$msg" -m "$(phasekit_trailers "$trailer_kind" "$file")" 2>"$cm_err"; then
     cat "$cm_err" >&2 2>/dev/null || true
     # v0.18.0 (review round 5): no commit, no squash — a squash of whatever
     # HEAD is (the watchdog's wip of this very index, committed inside the
@@ -4056,6 +4068,186 @@ The full verify tier no longer fits the session (docs/QUALITY_GATES.md \"Verify 
 A key already open in artifacts/deferrals.json is not asked for again. Phase commits are never refused for this. THEN RE-WRITE THE RECORD (the entry above is the change): the loop lands only a verdict written after this refusal. End your turn — the loop retries the landing."
 }
 
+# --- The phase bound (v0.32.0, audit B9) ------------------------------------
+# foundry-meta designs/DESIGN-phasekit-phase-replan-signal.md. A phase that
+# keeps landing partial commits under one acceptance is the expensive shape
+# (B5 iteration 2, phase 593: 41 partial commits, ten runs, $1,027, the plan
+# never re-cut; xmeo phase 646: 17 sessions before the operator was asked).
+# Two counters, both derived — nothing new is written to track them:
+#   partials = commits since the phase's last landing (the newest commit that
+#              touched phase-approval.json or project-complete.json, or whose
+#              Phasekit-Kind trailer is intake or replan; else the iteration
+#              base) — a checkpoint, a wrap-up, a watchdog wip, each one;
+#   sessions = cost-ledger sessions (v0.28.0) started after that commit.
+# At or past either bound the NEXT checkpoint commit (a phase-update.json
+# landing, the wrap-up's checkpoint) is refused through the repair channel
+# (label phase-bound, the breaker bounding it) — never a verdict landing: a
+# phase that approves at its ninth partial is a phase that finished. A
+# phase-update.json carrying `replan` {kind: append|recut, phases: [...],
+# why: "<one sentence>"} whose staged diff changes docs/PHASES.md is the way
+# out: it lands with trailer Phasekit-Kind: replan and the counters restart
+# there. PHASEKIT_PHASE_BOUND_PARTIALS (8) / PHASEKIT_PHASE_BOUND_SESSIONS (4);
+# 0 disables one. The orientation shows the counts (run-phase.sh). Parsed
+# here, at source time, so the verbs (`phasekit verify`) see the bounds too.
+PHASE_BOUND_PARTIALS="${PHASEKIT_PHASE_BOUND_PARTIALS:-8}"
+if [[ "$PHASE_BOUND_PARTIALS" =~ ^[0-9]+$ ]]; then PHASE_BOUND_PARTIALS=$((10#$PHASE_BOUND_PARTIALS)); else echo "WARN: ignoring non-numeric PHASEKIT_PHASE_BOUND_PARTIALS='$PHASE_BOUND_PARTIALS' (8)" >&2; PHASE_BOUND_PARTIALS=8; fi
+PHASE_BOUND_SESSIONS="${PHASEKIT_PHASE_BOUND_SESSIONS:-4}"
+if [[ "$PHASE_BOUND_SESSIONS" =~ ^[0-9]+$ ]]; then PHASE_BOUND_SESSIONS=$((10#$PHASE_BOUND_SESSIONS)); else echo "WARN: ignoring non-numeric PHASEKIT_PHASE_BOUND_SESSIONS='$PHASE_BOUND_SESSIONS' (4)" >&2; PHASE_BOUND_SESSIONS=4; fi
+phase_span_since() {
+  # The commit the phase in flight is counted from; nothing when none is
+  # known (then nothing is judged — a standalone tree before its first
+  # landing).
+  local a b
+  a="$(git log -n 1 --format=%H HEAD -- "$ARTIFACTS_DIR/phase-approval.json" "$ARTIFACTS_DIR/project-complete.json" 2>/dev/null)" || a=""
+  b="$(git log -n 400 --format='%H%x09%(trailers:key=Phasekit-Kind,valueonly,separator=%x2C)' HEAD 2>/dev/null \
+       | awk -F'\t' '!f && ($2 == "intake" || $2 == "replan") { print $1; f = 1 }')" || b=""
+  if [[ -n "$a" && -n "$b" ]]; then
+    # the newer of the two: the one with fewer commits after it
+    if [[ "$(git rev-list --count --first-parent "$b..HEAD" 2>/dev/null || echo 0)" -lt "$(git rev-list --count --first-parent "$a..HEAD" 2>/dev/null || echo 0)" ]]; then a="$b"; fi
+  elif [[ -z "$a" ]]; then
+    a="$b"
+  fi
+  if [[ -z "$a" ]]; then a="$(iteration_base_sha "$(supervising_iteration_label)" 2>/dev/null)" || a=""; fi
+  printf '%s' "$a"
+}
+
+phase_partials_since() {
+  # $1 = the span commit. Every commit after it up to HEAD is a partial: a
+  # verdict lands only at a landing, and a landing starts a new span. First
+  # parents only, merges excluded (review MAJOR 2): branch-per-iteration
+  # follows a landing with the target's squash commit and a merge-back,
+  # which are reachable from HEAD but are not the session's partials.
+  local n
+  n="$(git rev-list --count --first-parent --no-merges "$1..HEAD" 2>/dev/null)" || n=0
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  echo "$n"
+}
+
+phase_sessions_since() {
+  # $1 = the span commit. Cost-ledger sessions that started after that
+  # commit's time, THIS session excluded (bound 4 = the fifth session under
+  # one phase is the one refused); 0 without a ledger.
+  local t n
+  t="$(git log -1 --format=%ct "$1" 2>/dev/null)" || t=""
+  [[ "$t" =~ ^[0-9]+$ ]] || { echo 0; return 0; }
+  n="$(jq -r --argjson t "$t" --arg me "${COST_SESSION_ID:-}" '[(.sessions // [])[] | select(type == "object")
+        | select(($me == "") or ((.id // "") | tostring) != $me)
+        | ((.started_at // "") | tostring | try fromdateiso8601 catch 0) | select(. > $t)] | length' \
+        "$ARTIFACTS_DIR/logs/cost-ledger.json" 2>/dev/null)" || n=0
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  echo "$n"
+}
+
+phase_span_label() {
+  # $1 = the span commit, $2 = a record file (optional). The phase the span
+  # belongs to: the record's own phase, else the newest Phasekit-Phase
+  # trailer after the span commit, else "the phase in flight".
+  local p="" f="${2:-}"
+  if [[ -n "$f" ]]; then p="$(verdict_phase_id "$f")"; fi
+  if [[ -z "$p" && -n "${1:-}" ]]; then
+    p="$(git log --first-parent --no-merges --format='%(trailers:key=Phasekit-Phase,valueonly,separator=%x2C)' "$1..HEAD" 2>/dev/null | awk '!f && NF { print; f = 1 }')" || p=""
+  fi
+  if [[ -n "$p" ]]; then printf 'phase %s' "$p"; else printf '%s' "the phase in flight"; fi
+}
+
+phase_bound_counts() {
+  # Prints "<span> <partials> <sessions>", or nothing (no span: nothing judged).
+  local since
+  since="$(phase_span_since)"
+  [[ -n "$since" ]] || return 0
+  printf '%s %s %s' "$since" "$(phase_partials_since "$since")" "$(phase_sessions_since "$since")"
+}
+
+phase_bound_tripped() {
+  # $1 = partials, $2 = sessions: 0 when at or past a non-zero bound.
+  { [[ "$PHASE_BOUND_PARTIALS" -gt 0 && "$1" -ge "$PHASE_BOUND_PARTIALS" ]] \
+    || [[ "$PHASE_BOUND_SESSIONS" -gt 0 && "$2" -ge "$PHASE_BOUND_SESSIONS" ]]; }
+}
+
+has_replan() {
+  # The record says replan, whatever the shape (a non-object is a defect
+  # the model is told about, never silently a plain checkpoint — review).
+  [[ -f "${1:-}" ]] && jq -e 'type == "object" and has("replan")' "$1" >/dev/null 2>&1
+}
+
+replan_defects() {
+  # $1 = a phase-update.json carrying `replan`, $2 = staged (default) |
+  # working. One line per defect, nothing for a re-plan the loop accepts:
+  # an object; kind append|recut; phases an array (append: non-empty); why a
+  # non-empty sentence (decided: the loop checks only that it is there); and
+  # docs/PHASES.md changed in this commit (the plan actually changed).
+  local f="$1" mode="${2:-staged}" kind
+  if ! jq -e '.replan | type == "object"' "$f" >/dev/null 2>&1; then
+    echo "replan is not an object: {\"kind\": \"append\" | \"recut\", \"phases\": [...], \"why\": \"...\"}"
+    return 0
+  fi
+  kind="$(jq -r '.replan.kind // "" | tostring' "$f" 2>/dev/null)"
+  case "$kind" in append|recut) ;; *) echo "replan.kind is '${kind}', not append or recut" ;; esac
+  if ! jq -e '(.replan.phases // null) | type == "array"' "$f" >/dev/null 2>&1; then
+    echo "replan.phases is not an array of phase ids"
+  elif [[ "$kind" == append ]] && ! jq -e '(.replan.phases | length) > 0' "$f" >/dev/null 2>&1; then
+    echo "replan.phases is empty: an append names the phases it adds"
+  fi
+  jq -e '(.replan.why // "") | type == "string" and (gsub("\\s"; "") | length > 0)' "$f" >/dev/null 2>&1 \
+    || echo "replan.why is missing: one sentence on why the plan no longer fits the phase"
+  if [[ "$mode" == working ]]; then
+    { git diff --name-only HEAD -- docs/PHASES.md 2>/dev/null; git ls-files --others --exclude-standard -- docs/PHASES.md 2>/dev/null; } | grep . >/dev/null \
+      || echo "the record says replan but docs/PHASES.md is unchanged"
+  else
+    git diff --cached --name-only -- docs/PHASES.md 2>/dev/null | grep . >/dev/null \
+      || echo "the record says replan but docs/PHASES.md did not change in this commit"
+  fi
+}
+
+phase_bound_refusals() {
+  # $1 = the record this checkpoint rides (a phase-update.json; nothing at a
+  # wrap-up without one), $2 = staged (default) | working (phasekit verify).
+  # Prints one line, or nothing. A re-plan the loop accepts is never refused,
+  # whatever the counts; a record that says replan and is not one is.
+  local f="${1:-}" mode="${2:-staged}" counts since partials sessions label d
+  if [[ -n "$f" ]] && has_replan "$f"; then
+    d="$(replan_defects "$f" "$mode")"
+    [[ -z "$d" ]] || echo "the re-plan is not one the loop can accept: $(printf '%s\n' "$d" | paste -sd ';' - | sed 's/;/; /g')"
+    return 0
+  fi
+  counts="$(phase_bound_counts)"
+  [[ -n "$counts" ]] || return 0
+  read -r since partials sessions <<<"$counts"
+  phase_bound_tripped "$partials" "$sessions" || return 0
+  label="$(phase_span_label "$since" "$f")"
+  echo "${label} has landed ${partials} partial commit(s) over ${sessions} earlier session(s) since ${since:0:12} (bounds: ${PHASE_BOUND_PARTIALS} partials / ${PHASE_BOUND_SESSIONS} sessions) and this checkpoint carries no re-plan"
+}
+
+record_phase_bound_refusal() {
+  # $1 = phase_bound_refusals' line; $2 = "once" (the wrap-up): the same
+  # unchanged refusal already standing spends no second breaker attempt.
+  local line="$1" label="phase-bound"
+  echo "run-until-done: REFUSED — the phase bound: $line" >&2
+  if [[ "${2:-}" == once ]] && jq -e --arg l "$label" --arg t "$line" \
+       '.commit_refusal == true and .label == $l and ((.log_tail // "") | tostring | contains($t))' \
+       "$ARTIFACTS_DIR/phase-verify-failed.json" >/dev/null 2>&1; then
+    echo "  (already recorded for this refusal; no breaker attempt spent)" >&2
+    return 0
+  fi
+  record_commit_refusal "$label" "$line
+The plan for this phase no longer fits it (docs/QUALITY_GATES.md \"Major but self-resolvable discovered work\"): ${PHASE_BOUND_PARTIALS} partial commits or ${PHASE_BOUND_SESSIONS} sessions under one acceptance is the bound, and grinding more partials under the same acceptance is refused. Write artifacts/phase-update.json with a re-plan AND change docs/PHASES.md in the same turn — either APPEND follow-on phases (what this phase keeps is approvable alone; the rest moves to new phase sections) or RE-CUT this phase's acceptance so a part can approve now:
+  {\"phase\": \"<this phase>\", \"replan\": {\"kind\": \"append\" | \"recut\", \"phases\": [\"<the phase ids added or re-cut>\"], \"why\": \"<one sentence: why the plan no longer fits>\"}, \"suggested_commit_message\": \"Phase <id> re-planned: <what moved>\"}
+The loop commits that re-plan checkpoint (trailer Phasekit-Kind: replan) and the counters start again from it. A verdict (phase-approval.json, project-complete.json) is never refused for this: a phase that can approve now should. End your turn — the loop retries the commit."
+}
+
+export_phase_bound_state() {
+  # Before each turn: the counts for the orientation line run-phase.sh
+  # appends (PHASEKIT_PHASE_PARTIALS unset = no line).
+  local counts since partials sessions
+  unset PHASEKIT_PHASE_PARTIALS PHASEKIT_PHASE_SESSIONS PHASEKIT_PHASE_LABEL
+  counts="$(phase_bound_counts)"
+  [[ -n "$counts" ]] || return 0
+  read -r since partials sessions <<<"$counts"
+  export PHASEKIT_PHASE_PARTIALS="$partials" PHASEKIT_PHASE_SESSIONS="$sessions" \
+         PHASEKIT_PHASE_LABEL="$(phase_span_label "$since")" \
+         PHASEKIT_PHASE_BOUND_PARTIALS="$PHASE_BOUND_PARTIALS" PHASEKIT_PHASE_BOUND_SESSIONS="$PHASE_BOUND_SESSIONS"
+}
+
 compose_maintenance_prompt() {
   # v0.30.0 (audit B2): the maintenance-mode overrides, prepended to the
   # standard prompt at runtime exactly as compose_light_prompt does — no new
@@ -5477,6 +5669,19 @@ phasekit_verify() {
     echo "phasekit verify: add a deferral entry with key full-tier-over-budget to artifacts/project-complete.json (the landing's refusal text gives the entry), then run it again. The gate was not run." >&2
     return 1
   fi
+  # v0.32.0 (audit B9): the phase bound, judged as the checkpoint landing
+  # will — only when no verdict rides (a verdict lands first and is never
+  # refused for the bound; review MINOR 6).
+  local pbf=""
+  [[ -f "$ARTIFACTS_DIR/phase-update.json" ]] && pbf="$ARTIFACTS_DIR/phase-update.json"
+  if [[ -z "$(evidence_driver)" ]]; then
+    shape_bad="$(phase_bound_refusals "$pbf" working)"
+    if [[ -n "$shape_bad" ]]; then
+      echo "phasekit verify: RED — the landing will refuse this checkpoint: the phase bound: $shape_bad." >&2
+      echo "phasekit verify: write artifacts/phase-update.json with a \"replan\" (kind append or recut, the phases, a why) AND change docs/PHASES.md — or write the phase's verdict, which is never refused for this; then run it again. The gate was not run." >&2
+      return 1
+    fi
+  fi
   drv="$(evidence_driver)"
   stage_landing_tree "$drv" landing
   if [[ -n "${STAGE_LOCKED:-}" ]]; then
@@ -5577,6 +5782,8 @@ model_env_differences() {
   python3 - "$snap" <<'ENV_PY' 2>/dev/null || echo "(comparison unavailable)"
 import hmac, os, sys
 IGNORE = {"PWD", "OLDPWD", "SHLVL", "_", "TZ", "CLAUDE_MODE", "PHASEKIT_ITER", "PHASEKIT_RETRY_ATTEMPT",
+          "PHASEKIT_PHASE_PARTIALS", "PHASEKIT_PHASE_SESSIONS", "PHASEKIT_PHASE_LABEL",  # v0.32.0: the orientation's counts, not the gate's inputs
+          "PHASEKIT_BLOCKER_DECISION",  # v0.32.0: the orientation's blocker answer, not the gate's input
           "PHASEKIT_ENGINE_DIR",
           "ANTHROPIC_MODEL", "AI_AGENT", "CLAUDECODE", "CLAUDE_PID", "COREPACK_ENABLE_AUTO_PIN",
           "GIT_EDITOR", "NoDefaultCurrentDirectoryInExePath"}
@@ -7254,6 +7461,33 @@ wrapup_commit() {
     echo "Wrap-up: tree already clean — nothing substantive to commit."
     return 0
   fi
+  # v0.32.0 (audit B9): a wrap-up checkpoint at or past the phase bound is
+  # refused too (after the clean check: an empty wrap-up spends no attempt —
+  # review MAJOR 4). The work is not left behind: it is banked the way a red
+  # gate's wrap-up banks it, as an UNVERIFIED wip commit (one more partial,
+  # the refusal left standing), and the handoff asks for the re-plan. A
+  # verdict that rides is never refused for this.
+  local _wbound="" _wupd=""
+  if [[ -z "$_wdrv" ]]; then
+    [[ -f "$ARTIFACTS_DIR/phase-update.json" ]] && _wupd="$ARTIFACTS_DIR/phase-update.json"
+    _wbound="$(phase_bound_refusals "$_wupd")"
+    if [[ -n "$_wbound" ]]; then
+      record_phase_bound_refusal "$_wbound" once
+      local _wb_head
+      _wb_head="$(git rev-parse HEAD 2>/dev/null || true)"
+      if post_verify_commit_gates wrapup; then
+        deadline_lastresort_commit wrapup || true
+      fi
+      if [[ "$(git rev-parse HEAD 2>/dev/null || true)" != "$_wb_head" ]]; then
+        write_session_handoff false "the phase bound refused the wrap-up's checkpoint; the standing work was banked as an UNVERIFIED wip commit (one more partial) — write artifacts/phase-update.json with a replan (append or recut, with a why) AND change docs/PHASES.md, then end your turn; the loop lands the re-plan (artifacts/phase-verify-failed.json names the counts and the recipe)${_wnote}"
+        echo "Wrap-up: the phase bound refuses this checkpoint — the work is banked as an unverified wip $(git rev-parse --short HEAD 2>/dev/null); the next session must re-plan (phase-verify-failed.json + session-handoff.json record the state)." >&2
+      else
+        write_session_handoff false "the phase bound refused the wrap-up's checkpoint and the work could not be banked (see the session log) — it is on disk, uncommitted: write artifacts/phase-update.json with a replan (append or recut, with a why) AND change docs/PHASES.md, then end your turn; the loop lands the re-plan with the standing work${_wnote}"
+        echo "Wrap-up: the phase bound refuses this checkpoint — leaving the work uncommitted (phase-verify-failed.json + session-handoff.json record the state)." >&2
+      fi
+      return 0
+    fi
+  fi
   if staged_touches_security_pair; then
     write_session_handoff false "put the changed .claude/settings.json / .github/workflows/ files back as HEAD has them (edit them back: git show HEAD:<path> > <path>) — the loop never commits them — then redo the phase work without touching them"
     echo "Wrap-up: staged changes touch committed .claude/settings.json or .github/workflows/ — leaving work uncommitted (security-critical, never committed by the loop). Handoff note written." >&2
@@ -7329,7 +7563,9 @@ wrapup_commit() {
   # gates judge it); any other failure leaves the gated, staged work for the
   # next session / the scheduler's complete-but-dirty backstop. Neither is
   # worth dying over at session end.
-  if ! git commit -m "chore(workflow): session wrap-up — soft stop before session end" -m "$(phasekit_trailers wrapup)" 2>/dev/null; then
+  local _wkind="wrapup"
+  if [[ -z "$_wdrv" ]] && has_replan "$ARTIFACTS_DIR/phase-update.json"; then _wkind="replan"; fi
+  if ! git commit -m "chore(workflow): session wrap-up — soft stop before session end" -m "$(phasekit_trailers "$_wkind" "${_wupd:-}")" 2>/dev/null; then
     if git diff --cached --quiet 2>/dev/null; then
       echo "Wrap-up: staged work was already landed by a concurrent last-resort commit — nothing left to commit."
     else
@@ -7896,6 +8132,19 @@ verdict_retry_used=0
 # whose verify gate failed (the staged work belongs to that same phase, so its
 # message is the right one).
 ITER_START_MARKER="$(mktemp)"
+
+# v0.32.0 (rider): a standing block with a NEWER answer. The supervisor's
+# artifacts/blocker-resolution.json is git-excluded and the iteration's
+# cleanup removes phase-blocked.json before every turn, so the pairing is
+# read HERE, once per session, before the first cleanup — and run-phase.sh
+# reads the decision to the model while the flag stands (review BLOCKER 1:
+# until v0.32.0 nothing ever told the model; xmeo phase 646 asked one
+# question three sessions running with the answer beside it).
+if [[ -f "$ARTIFACTS_DIR/phase-blocked.json" && -f "$ARTIFACTS_DIR/blocker-resolution.json" \
+      && "$ARTIFACTS_DIR/blocker-resolution.json" -nt "$ARTIFACTS_DIR/phase-blocked.json" ]]; then
+  export PHASEKIT_BLOCKER_DECISION=1
+  echo "run-until-done: an operator decision answers the standing blocker (artifacts/blocker-resolution.json is newer than phase-blocked.json) — read to the session with its prompt"
+fi
 # Exported for the Stop hook (.claude/hooks/require-verdict.sh), which must
 # answer "was this artifact written during THIS iteration?" exactly as
 # artifact_written_this_iteration() does. One marker, one answer.
@@ -8217,6 +8466,8 @@ while [[ "$iteration" -le "$MAX_ITERATIONS" ]]; do
   # trap when the iteration concludes with a verdict, and left behind by a
   # kill — see write_provisional_handoff.
   write_provisional_handoff "$iteration"
+  # v0.32.0 (audit B9): the phase bound's counts for this turn's orientation.
+  export_phase_bound_state
 
   # First attempt of iteration 1 in `new` mode uses fresh-session semantics;
   # retries (and every later iteration) use `continue` so they resume the

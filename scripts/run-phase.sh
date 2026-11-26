@@ -60,6 +60,43 @@ if [[ "${PHASEKIT_SESSION_DEADLINE:-}" =~ ^[0-9]+$ ]]; then
 ${_clk_line}"
 fi
 
+# v0.32.0 (audit B9, the phase bound): the counts the loop measured for the
+# phase in flight, so the model sees the number before a checkpoint is
+# refused by it. Appended like the clock; inert without the loop
+# (PHASEKIT_PHASE_PARTIALS unset — an interactive or standalone run).
+if [[ "${PHASEKIT_PHASE_PARTIALS:-}" =~ ^[0-9]+$ ]]; then
+  _pb_line="Phase bound: ${PHASEKIT_PHASE_LABEL:-the phase in flight} has ${PHASEKIT_PHASE_PARTIALS} partial commit(s) over ${PHASEKIT_PHASE_SESSIONS:-0} earlier session(s) since its last landing (bounds ${PHASEKIT_PHASE_BOUND_PARTIALS:-8} partials / ${PHASEKIT_PHASE_BOUND_SESSIONS:-4} sessions). At a bound the next checkpoint must carry a re-plan — artifacts/phase-update.json with \"replan\": {\"kind\": \"append\" | \"recut\", \"phases\": [...], \"why\": \"<one sentence>\"} and a changed docs/PHASES.md (append follow-on phases, or re-cut this phase's acceptance so a part can approve now); a verdict is never refused for it."
+  PROMPT_CONTENT="${PROMPT_CONTENT}
+
+${_pb_line}"
+fi
+
+# v0.32.0 (rider): the operator's answer to a standing blocker. A supervisor
+# answers artifacts/phase-blocked.json by writing artifacts/blocker-resolution.json
+# (git-excluded, so no status shows it); until now nothing read it to the
+# model, and a session could ask the same question again with the answer
+# beside it (xmeo phase 646, three sessions). The loop pairs the two files
+# once per session, before its first cleanup removes phase-blocked.json, and
+# exports PHASEKIT_BLOCKER_DECISION=1; a direct run pairs them here. The
+# text is bounded by jq itself (a pipe into head would SIGPIPE jq under
+# pipefail and drop the whole line — review MINOR 5).
+_br_pending=""
+if [[ -f "$ROOT_DIR/artifacts/blocker-resolution.json" ]]; then
+  if [[ "${PHASEKIT_BLOCKER_DECISION:-}" == 1 ]]; then _br_pending=1
+  elif [[ -f "$ROOT_DIR/artifacts/phase-blocked.json" && "$ROOT_DIR/artifacts/blocker-resolution.json" -nt "$ROOT_DIR/artifacts/phase-blocked.json" ]]; then _br_pending=1
+  fi
+fi
+if [[ -n "$_br_pending" ]]; then
+  _br_line="$(jq -r '"Operator decision on your blocker (artifacts/blocker-resolution.json, " + ((.resolved_at // "") | tostring) + "): " + (((.resolution // "") | tostring) | .[0:6000])' \
+              "$ROOT_DIR/artifacts/blocker-resolution.json" 2>/dev/null || true)"
+  if [[ -n "$_br_line" ]]; then
+    PROMPT_CONTENT="${PROMPT_CONTENT}
+
+${_br_line}
+It answers the artifacts/phase-blocked.json you wrote when you stopped (the loop clears that file at a turn's start; the answer file stays): apply the decision and do not ask the question again."
+  fi
+fi
+
 cd "$ROOT_DIR"
 
 # Per-iteration log capture. PHASEKIT_ITER is set by run-until-done.sh; when

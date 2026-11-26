@@ -274,6 +274,8 @@ class Repo:
                     "PHASEKIT_VERIFY_BUDGET_SECONDS", "PHASEKIT_SQUASH_TARGET",
                     "PHASEKIT_WORK_BRANCH", "PHASEKIT_BOUNDARY_KILL_PROBE",
                     "PHASEKIT_WRAPUP_LEAD_SECONDS", "PHASEKIT_LASTRESORT_LEAD_SECONDS",
+                    "PHASEKIT_PHASE_BOUND_PARTIALS", "PHASEKIT_PHASE_BOUND_SESSIONS",
+                    "PHASEKIT_BLOCKER_DECISION",
                     "FINAL_KIND", "GATE"):
             run_env.pop(var, None)
         run_env.update({

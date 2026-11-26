@@ -730,6 +730,54 @@
       "default": "set by the loop for the gate's process only: fast | full",
       "container_forwarded": false,
       "semantics": "v0.30.0 (audit B4). The tier the loop expects the gate to run, the verify memo's own answer (verify_memo_tier): full when artifacts/project-complete.json exists or the iteration runs in maintenance mode, fast otherwise. Told to the gate so a gate that reads it agrees with the memo instead of inferring the tier from the record's presence; a gate that ignores it keeps its own rule (the python-uv template honours it: PHASEKIT_TIER wins over the record's presence, --fast/--full win over both). Never a request to skip anything: full at completion is the doctrine, unchanged."
+    },
+    {
+      "name": "PHASEKIT_PHASE_BOUND_PARTIALS",
+      "kind": "consumed",
+      "read_by": ["scripts/run-until-done.sh", "scripts/run-phase.sh"],
+      "default": "8",
+      "container_forwarded": true,
+      "semantics": "v0.32.0 (audit B9, foundry-meta designs/DESIGN-phasekit-phase-replan-signal.md). Partial commits under one phase since its last landing (every commit after the newest one touching phase-approval.json or project-complete.json, or trailered Phasekit-Kind intake|replan; else after the iteration base) at or past which the NEXT checkpoint commit (a phase-update.json landing, the wrap-up's checkpoint) is refused (label `phase-bound`) unless it carries a `replan` whose commit changes docs/PHASES.md. 0 disables this counter; a non-numeric value is ignored with a WARN (8). Never refuses a verdict landing. Forwarded by container-setup.sh when set."
+    },
+    {
+      "name": "PHASEKIT_PHASE_BOUND_SESSIONS",
+      "kind": "consumed",
+      "read_by": ["scripts/run-until-done.sh", "scripts/run-phase.sh"],
+      "default": "4",
+      "container_forwarded": true,
+      "semantics": "v0.32.0 (audit B9). Cost-ledger sessions (artifacts/logs/cost-ledger.json sessions[].started_at, recorded when a session is armed with a deadline) started after the phase's last landing, THIS session excluded, at or past which the same refusal applies (bound 4: the fifth session under one phase is the one refused). 0 disables this counter; non-numeric is ignored with a WARN (4). Standalone runs (no deadline, no session record) never trip it."
+    },
+    {
+      "name": "PHASEKIT_PHASE_PARTIALS",
+      "kind": "exported",
+      "read_by": ["scripts/run-phase.sh"],
+      "default": "set by the loop before each turn (export_phase_bound_state); unset when no span is known",
+      "container_forwarded": false,
+      "semantics": "v0.32.0 (audit B9). The phase bound's measured partial-commit count for the phase in flight, exported with PHASEKIT_PHASE_SESSIONS (the session count) and PHASEKIT_PHASE_LABEL (the phase: the newest Phasekit-Phase trailer in the span, else \"the phase in flight\") so run-phase.sh appends the one orientation line (\"Phase bound: …\", prompt only, never the rules). Ignored by the verify memo's environment comparison (not the gate's inputs). Nothing else reads them."
+    },
+    {
+      "name": "PHASEKIT_PHASE_SESSIONS",
+      "kind": "exported",
+      "read_by": ["scripts/run-phase.sh"],
+      "default": "set by the loop before each turn beside PHASEKIT_PHASE_PARTIALS; unset when no span is known",
+      "container_forwarded": false,
+      "semantics": "v0.32.0 (audit B9). The phase bound's measured session count for the phase in flight (cost-ledger sessions started after its last landing); see PHASEKIT_PHASE_PARTIALS."
+    },
+    {
+      "name": "PHASEKIT_PHASE_LABEL",
+      "kind": "exported",
+      "read_by": ["scripts/run-phase.sh"],
+      "default": "set by the loop before each turn beside PHASEKIT_PHASE_PARTIALS; unset when no span is known",
+      "container_forwarded": false,
+      "semantics": "v0.32.0 (audit B9). The phase the counts belong to: the newest Phasekit-Phase trailer among the span's commits, else the words \"the phase in flight\"; see PHASEKIT_PHASE_PARTIALS."
+    },
+    {
+      "name": "PHASEKIT_BLOCKER_DECISION",
+      "kind": "exported",
+      "read_by": ["scripts/run-phase.sh"],
+      "default": "unset; 1 for the whole session when, at loop start, artifacts/blocker-resolution.json is newer than artifacts/phase-blocked.json",
+      "container_forwarded": false,
+      "semantics": "v0.32.0 (rider). The loop pairs the supervisor's answer with the session's standing block ONCE per session, before the first iteration's cleanup removes phase-blocked.json, and exports this flag; run-phase.sh then appends \"Operator decision on your blocker …\" (the resolution, bounded to 6000 characters by jq) to the prompt of every turn of that session. A direct run-phase.sh run without the flag pairs the two files itself. Ignored by the verify memo's environment comparison."
     }
   ],
   "artifacts": [
@@ -754,8 +802,20 @@
       "verdict": true,
       "transient_signal": false,
       "hidden": false,
-      "when": "Written by the session when it revised the phase plan/roadmap instead of approving a phase; the loop commits it.",
-      "keys": ["suggested_commit_message"]
+      "when": "Written by the session when it revised the phase plan/roadmap instead of approving a phase; the loop commits it as a checkpoint. v0.32.0 (audit B9, foundry-meta designs/DESIGN-phasekit-phase-replan-signal.md): a checkpoint at or past the PHASE BOUND — PHASEKIT_PHASE_BOUND_PARTIALS (8) partial commits or PHASEKIT_PHASE_BOUND_SESSIONS (4) cost-ledger sessions under one phase since its last landing (the newest commit touching phase-approval.json or project-complete.json, or trailered Phasekit-Kind intake|replan; else the iteration base) — is REFUSED through phase-verify-failed.json (label `phase-bound`, commit_refusal, the breaker bounding it; the wrap-up's checkpoint too, once and only when something is staged — the work is then banked as an UNVERIFIED wip commit, one more partial, and the handoff asks for the re-plan) unless the record carries `replan`: {kind: \"append\" | \"recut\", phases: [<ids>], why: <one sentence, required>} and the commit changes docs/PHASES.md (append: at least one new phase; the array non-empty). Such a record lands with trailer `Phasekit-Kind: replan` and the counters restart there; a `replan` that is not one (kind, phases, why, or an unchanged docs/PHASES.md) is refused with the same label at any count. A verdict landing is never refused for the bound. `phasekit verify` reports RED the same way; run-phase.sh appends the counts to the prompt (\"Phase bound: …\", from PHASEKIT_PHASE_PARTIALS/SESSIONS/LABEL the loop exports per turn).",
+      "keys": ["suggested_commit_message", "phase", "replan"]
+    },
+    {
+      "name": "blocker-resolution.json",
+      "path": "artifacts/blocker-resolution.json",
+      "writers": ["supervisor"],
+      "consumers": ["scripts/run-phase.sh"],
+      "lifecycle": "written by a supervisor to answer artifacts/phase-blocked.json (the Foundry orchestrator's resolve-blocker route writes {resolution, resolved_at} atomically and git-excludes the path); never written, deleted or committed by the loop",
+      "verdict": false,
+      "transient_signal": false,
+      "hidden": false,
+      "when": "v0.32.0 (rider). At loop start, when the file is NEWER (mtime) than artifacts/phase-blocked.json, the loop exports PHASEKIT_BLOCKER_DECISION=1 for the session (the iteration's cleanup removes phase-blocked.json before every turn, so the pairing is read before the first cleanup); run-phase.sh then appends \"Operator decision on your blocker (artifacts/blocker-resolution.json, <resolved_at>): <resolution>\" (bounded to 6000 characters) to every turn's prompt (never the rules) with the instruction to apply it and not ask again; a direct run-phase.sh run pairs the files itself; CONTINUE_PROMPT.txt names the file. Before v0.32.0 nothing read it to the model (xmeo phase 646 asked one question three sessions running with the answer beside it). Absent, or older than the block: nothing is appended.",
+      "keys": ["resolution", "resolved_at"]
     },
     {
       "name": "project-complete.json",
@@ -790,7 +850,7 @@
       "verdict": false,
       "transient_signal": true,
       "hidden": false,
-      "when": "Written by the loop after each failed verify (or contracts-gate) run, carrying the failure for the next iteration to fix. attempts feeds the circuit breaker. v0.18.2: also written for a refusal of a commit a turn's verdict drives (commit_from_artifact) or of the kept-out claim's landing that is not the gate — the credential scan of docs/LEARNINGS*.md (label `commit gate (after verify)`; only the REFUSED line, never the matched text), a path git cannot stage (`git add (paths git cannot stage)`, the paths named), git refusing the commit (`git commit …`, git's stderr); v0.24.0: a landing whose records carry a deferral entry without an `item` (`deferral entries without item (approval-deferrals)`, each entry named, before the gate runs); v0.25.0: a landing that completes the iteration while docs/ROADMAP.md entries the iteration added under `## Next` are unresolved (`roadmap entries this iteration added left unresolved`, each entry named with its line, before the gate runs; see the roadmap-entries convention); v0.26.0: a landing whose project rules register or record `rules_touched` has findings (`project rules register (docs/project/RULES.md)`, each finding named, before the gate runs; see the project-rules convention) — with `commit_refusal: true`: a green gate does not clear it (its attempts count to the breaker), a commit that happens does. v0.14.10: a gate that WROTE to the tree is red even when its command exited 0 (exit_code stays the command's own; null when the command never returned — a footprint settled at loop start after a kill inside the gate, attempts unchanged): gate_footprint lists the paths the loop restored (tracked, back to HEAD) or deleted (untracked), gate_footprint_rule is the verify-gate-read-only convention's sentence and gate_footprint_recipe the fix (gate output under artifacts/logs/ or another ignored path); the three keys are absent on an ordinary red. Dirt present before the gate is the session's and never appears here.",
+      "when": "Written by the loop after each failed verify (or contracts-gate) run, carrying the failure for the next iteration to fix. attempts feeds the circuit breaker. v0.18.2: also written for a refusal of a commit a turn's verdict drives (commit_from_artifact) or of the kept-out claim's landing that is not the gate — the credential scan of docs/LEARNINGS*.md (label `commit gate (after verify)`; only the REFUSED line, never the matched text), a path git cannot stage (`git add (paths git cannot stage)`, the paths named), git refusing the commit (`git commit …`, git's stderr); v0.24.0: a landing whose records carry a deferral entry without an `item` (`deferral entries without item (approval-deferrals)`, each entry named, before the gate runs); v0.25.0: a landing that completes the iteration while docs/ROADMAP.md entries the iteration added under `## Next` are unresolved (`roadmap entries this iteration added left unresolved`, each entry named with its line, before the gate runs; see the roadmap-entries convention); v0.26.0: a landing whose project rules register or record `rules_touched` has findings (`project rules register (docs/project/RULES.md)`, each finding named, before the gate runs; see the project-rules convention); v0.32.0: a checkpoint at or past the phase bound without an acceptable `replan` (label `phase-bound`, the phase, both counts and both bounds named; see phase-update.json) — with `commit_refusal: true`: a green gate does not clear it (its attempts count to the breaker), a commit that happens does. v0.14.10: a gate that WROTE to the tree is red even when its command exited 0 (exit_code stays the command's own; null when the command never returned — a footprint settled at loop start after a kill inside the gate, attempts unchanged): gate_footprint lists the paths the loop restored (tracked, back to HEAD) or deleted (untracked), gate_footprint_rule is the verify-gate-read-only convention's sentence and gate_footprint_recipe the fix (gate output under artifacts/logs/ or another ignored path); the three keys are absent on an ordinary red. Dirt present before the gate is the session's and never appears here.",
       "keys": ["verify_failed", "command", "label", "exit_code", "attempts", "log_tail", "ts", "gate_footprint", "gate_footprint_rule", "gate_footprint_recipe", "commit_refusal"]
     },
     {

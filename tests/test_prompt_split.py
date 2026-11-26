@@ -19,6 +19,7 @@ Pinned here:
 Run from the repo root: python3 -m unittest tests.test_prompt_split
 """
 
+import json
 import os
 import re
 import shutil
@@ -139,6 +140,49 @@ class RunPhaseSplit(unittest.TestCase):
         argv = self.run_phase(PROMPT, PHASEKIT_SESSION_DEADLINE=deadline)
         self.assertIn("Session clock:", self._flag(argv, "-p"))
         self.assertNotIn("Session clock:", self._flag(argv, "--append-system-prompt"))
+
+    def test_the_phase_bound_line_joins_the_prompt_with_the_counts(self):
+        # v0.32.0 (audit B9): the loop exports the counts; run-phase.sh says them.
+        argv = self.run_phase(PROMPT, PHASEKIT_PHASE_PARTIALS="7", PHASEKIT_PHASE_SESSIONS="2",
+                              PHASEKIT_PHASE_LABEL="phase-593", PHASEKIT_PHASE_BOUND_PARTIALS="8",
+                              PHASEKIT_PHASE_BOUND_SESSIONS="4")
+        prompt = self._flag(argv, "-p")
+        self.assertIn("Phase bound: phase-593 has 7 partial commit(s) over 2 earlier session(s)", prompt)
+        self.assertIn("bounds 8 partials / 4 sessions", prompt)
+        self.assertIn('"replan"', prompt)
+        self.assertNotIn("Phase bound: phase-593", self._flag(argv, "--append-system-prompt"))
+        argv = self.run_phase(PROMPT)
+        self.assertNotIn("Phase bound: ", self._flag(argv, "-p") + "\n", "no counts, no line (standalone)")
+
+    def test_the_operators_blocker_decision_joins_the_prompt_when_newer_than_the_block(self):
+        # v0.32.0 (rider): the supervisor's answer beside the session's question.
+        blocked = self.proj / "artifacts" / "phase-blocked.json"
+        answer = self.proj / "artifacts" / "blocker-resolution.json"
+        blocked.write_text('{"blocked": true, "reason": "A or B?"}\n')
+        answer.write_text('{"resolution": "B — keep them as named exceptions", "resolved_at": "2026-11-26T16:57:54Z"}\n')
+        now = time.time()
+        os.utime(blocked, (now - 100, now - 100))
+        os.utime(answer, (now, now))
+        prompt = self._flag(self.run_phase(PROMPT), "-p")
+        self.assertIn("Operator decision on your blocker (artifacts/blocker-resolution.json, 2026-11-26T16:57:54Z): "
+                      "B — keep them as named exceptions", prompt)
+        self.assertIn("do not ask the question again", prompt)
+        # the question re-asked after the answer: the stale answer is not read
+        os.utime(blocked, (now + 100, now + 100))
+        prompt = self._flag(self.run_phase(PROMPT), "-p")
+        self.assertNotIn("Operator decision", prompt)
+        # no standing block: nothing is read, whatever the file says
+        blocked.unlink()
+        prompt = self._flag(self.run_phase(PROMPT), "-p")
+        self.assertNotIn("Operator decision", prompt)
+        # the loop's pairing (it reads the two files before its cleanup removes the block) is the flag
+        prompt = self._flag(self.run_phase(PROMPT, PHASEKIT_BLOCKER_DECISION="1"), "-p")
+        self.assertIn("Operator decision on your blocker", prompt)
+        # a huge answer is bounded by jq, never dropped by a SIGPIPE'd pipe
+        answer.write_text(json.dumps({"resolution": "B " * 100000, "resolved_at": "2026-11-26T16:57:54Z"}) + "\n")
+        prompt = self._flag(self.run_phase(PROMPT, PHASEKIT_BLOCKER_DECISION="1"), "-p")
+        self.assertIn("Operator decision on your blocker", prompt)
+        self.assertLess(len(prompt), 20000)
 
     def test_a_prompt_file_without_the_marker_is_sent_whole(self):
         custom = self.tmp / "custom.txt"

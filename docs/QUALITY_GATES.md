@@ -881,6 +881,21 @@ If the new work is substantial but can be resolved using existing repo context a
 - do not ask the user for confirmation merely to continue planning
 - write `artifacts/phase-update.json` if the phase plan changed materially
 
+**The phase bound (v0.32.0) makes the split mechanical.** The loop counts, per phase, the partial commits since the
+phase's last landing (every checkpoint, wrap-up or watchdog wip) and the sessions the cost ledger recorded since it; the
+orientation shows both ("Phase bound: …"). At the bound — `PHASEKIT_PHASE_BOUND_PARTIALS` (8) or
+`PHASEKIT_PHASE_BOUND_SESSIONS` (4); 0 disables one — the NEXT checkpoint is refused through
+`artifacts/phase-verify-failed.json` (label `phase-bound`, `commit_refusal`, the breaker bounding it) until
+`phase-update.json` carries `"replan": {"kind": "append" | "recut", "phases": [...], "why": "<one sentence>"}` and
+`docs/PHASES.md` changed in the same commit: `append` adds the follow-on phase sections (what this phase keeps is
+approvable alone), `recut` changes this phase's own section so a part can approve now. The re-plan lands as a checkpoint
+with trailer `Phasekit-Kind: replan` and the counters restart there; a `replan` without a `why`, or whose commit leaves
+`docs/PHASES.md` unchanged, is refused the same way. A verdict (`phase-approval.json`, `project-complete.json`) is never
+refused for the bound: a phase that can approve now should. The wrap-up's checkpoint is refused too (once, and only when
+something is staged): the standing work is banked as an unverified wip commit, one more partial, and the handoff asks the
+next session for the re-plan. `phasekit verify` reports the same tree RED. A supervisor's answer to a blocker
+(`artifacts/blocker-resolution.json`, newer than `phase-blocked.json`) is read to the session with its prompt.
+
 ### External blocker
 If required information is genuinely missing from the repo and cannot be resolved autonomously:
 - write `artifacts/phase-blocked.json`

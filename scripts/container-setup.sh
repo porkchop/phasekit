@@ -754,6 +754,15 @@ run_container() {
   if [[ -n "${PHASEKIT_EVIDENCE_FILES:-}" ]]; then
     docker_args+=(-e PHASEKIT_EVIDENCE_FILES="$PHASEKIT_EVIDENCE_FILES")
   fi
+  # v0.32.0 (audit B9): the phase bound's two knobs (partial commits /
+  # sessions under one phase before the next checkpoint must re-plan);
+  # defaults live in the loop, so forwarding is only needed on an override.
+  if [[ -n "${PHASEKIT_PHASE_BOUND_PARTIALS:-}" ]]; then
+    docker_args+=(-e PHASEKIT_PHASE_BOUND_PARTIALS="$PHASEKIT_PHASE_BOUND_PARTIALS")
+  fi
+  if [[ -n "${PHASEKIT_PHASE_BOUND_SESSIONS:-}" ]]; then
+    docker_args+=(-e PHASEKIT_PHASE_BOUND_SESSIONS="$PHASEKIT_PHASE_BOUND_SESSIONS")
+  fi
   # Deadline-watchdog tuning knobs (v0.13.0) ride beside the deadline they
   # qualify; defaults are computed in-loop, so forwarding is only needed when
   # an operator overrides them.
