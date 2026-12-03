@@ -666,6 +666,11 @@ files:
     # the C1 stage 3 part A record (hooks.py on shfmt, the hook corpus, the
     # retirements, the push-credential scrub). Engine-side only.
 
+  docs/c1/STAGE3B.md:
+    ownership: scaffold-internal
+    # the C1 stage 3 part B record (refusals, advisories, runner.py, the
+    # vendored refusal, the probe requires shfmt, the whole suite). Engine-side only.
+
   # --- the engine outside the repository (v0.19.0): engine-only, never
   # installed into a project (a pinned project runs them from the engine
   # store; a vendored one keeps its vendored scripts) ---
