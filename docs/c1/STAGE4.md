@@ -574,3 +574,94 @@ whole suite once: `Ran 1948 tests in 1262.230s — OK (skipped=28)`. `enrich-pro
 record's commit (the new fixture is under `tests/**`).
 
 **Size.** `wc -l phasekit_core/*.py` 13,291 (session 8: 12,813); code-only 10,499 (+411, all `hooks.py`).
+
+## Session 10: round 6, closing the guard for v1.0.0
+
+The sixth fresh reviewer read the session-9 diff at 0b1d0ac. Its findings:
+- **F2 (cwd inside `.git`): sound.**
+- **Robustness: no traceback** in 62 adversarial inputs. Recursion and parse limits fail closed, and a 1 MB command
+  takes 350 ms.
+- **Latency on the 335 realistic commands:** p50 32 ms, p99 44 ms.
+- **Verdict:** "yes, fix F1 first".
+
+Re-measured after this session's fixes (scratchpad `review-guard6/robust.py`, `r5_ord`):
+- 59 adversarial inputs, 0 tracebacks, 0 timeouts. The slowest is a 2,000-term `&&` chain, refused fail-closed on
+  `RecursionError` in 2.4 s.
+- The 335 realistic commands: p50 31 ms, p99 39 ms, max 40 ms.
+
+| # | Item | Fix (`phasekit_core/hooks.py`) |
+|---|---|---|
+| F1 | Compound and function pipe sinks | A sink that is `{ …; }`, `( … )`, if/while/for/case, or a function call is judged by its inner commands (`_inner_calls`, not descending into substitutions). A literal reserved script into an inner shell or executor is refused exactly as `echo X \| bash` is; a generated or transformed one is refused as unjudgeable; `\|&` takes the same path. In a function sink, `"$@"` is the call's arguments (`g(){ "$@"; }; echo X \| g bash`). A function that only echoes is a literal producer (`f(){ echo …; }; f \| bash`). A compound of `cat`/`tee`/`true` passes the literal through (`\| { cat; } \| bash`) |
+| F2 | xargs options | Parsed as xargs parses them: short clusters (`-0I{}`, `-rI{}`, `-tI{}`), `-I R`/`-J R`, `-i[R]`, `--replace[=R]`; `-a`, `-d`, `-E`, `-L`, `-n`, `-P`, `-s`, `-S` consume their argument (glued or next); `-e[EOF]`/`-l[N]` take only a glued value |
+| F3 | `"$@"` dispatch | A definition runs nothing and is no longer judged when it is written. A call walks the body in the caller's shell with the call's arguments bound: `"$@"`/`"${@}"` spread them (`"$*"` only as the command word), and a positional command word (`"$1" status`) is its literal. `run(){ "$@"; }; run npm test` is allowed; `run git commit -m x` is refused; `run "$CMD"` stays refused as a non-literal command word (row 1300). `local`/`declare` names are restored at return; `shift`, `set a b`, `unset -f` are followed; `git` arguments, `eval`, `bash -c "…$1…"` (the outer expansion) and `env X="$1"` resolve through the bound positionals. A call deeper than two levels is judged with its positionals unknown |
+| F4 | `while read` over a pipe | Over a literal producer (a pipe through tee/cat, a herestring, `< <(echo …)`), each line (the first 16) is bound and the body judged. Over an unknown producer (`ls`, `cat list`, `< FILE`), the read variables are the stdin marker, so `rm -r "$d"`, a `.git` writer and `$l` as a command word take the stdin rules. A bare `read` with no pipe reads the marker; `mapfile`/`readarray` herestrings set `NAME[i]`; `jq … \| while read n; do echo $n; done` stays allowed |
+| F5 | Creating inside `.git` | `touch`, `mkdir`, `mkfifo`, `mknod`, `ln -s` and `cp` that create a path inside `.git` are `.git` writes (`.git/index.lock` wedges git). This reverses session 4's "touch is harmless" (declared) |
+| F6 | A producer naming `.git` | `find .git …`, `ls .git/*`, `echo .git/HEAD`, `printf '%s\n' .git/index` feeding xargs and a writer: the stdin names `.git`, so the write is refused (non-recursive included). This was already in force since session 8 and is now pinned in both directions |
+| F7 | Substitutions as `rm -r` targets | A literal substitution is what it prints (`$(echo .git)`, `` `echo .git` ``, `$(pwd)`, `$(printf …)`, `$(true)`), and the result is judged. Any other (`$(find …)`, `$(cat list)`, `$(<f)`, `$(git rev-parse …)`) is refused under the loop as unjudgeable, consistent with redirect targets. `rm -rf "$T"` (a variable) stays allowed as before |
+| — | Also | `clean(){ cd "$1" && rm -rf *; }; clean build` is followed (the positional is bound at the call). printf reuses its format for the remaining arguments and honours widths, precision, `%c` and `--`. A literal pipe into xargs is judged per concrete item, so the bare-stdin rules stand down for it (`echo build \| xargs rm -rf` is allowed); the literal reaches a member only through tee/cat. `{}/node_modules` names its own leaf while `{}/.git` names `.git`; `cd` into a stdin path loses the cwd. `parallel` without `:::` reads stdin items, and with `:::` each input is appended. `fish` is a shell; `sed`'s `e`, Perl/Ruby backticks, `vim`/`ex` `!` and `make -f-` are executors. `rm -rf ""` removes nothing |
+
+**Recorded trade-off:** `echo 'npm test' | sed s/x/y/ | bash` stays refused. A transformed script cannot be
+judged, as the triage said.
+
+**Declared changes to earlier rows (verdicts):**
+- `REVIEW_GUARD` `touch .git/x` is now refused (F5).
+- In the `s8` fixture, 12 rows carry `"s10"`:
+  - Definition-only functions are allowed (F3: a definition runs nothing).
+  - `C={git,}; $C commit` is allowed (the command `{git,}` runs nothing).
+  - `bash -c "$*" git commit` is allowed (the outer `$*` is empty).
+  - `touch`/`mkdir` inside `.git` are refused (F5).
+- In the `s9` fixture, 43 rows carry `"s10"`:
+  - The F7 substitutions are refused.
+  - Perl/Ruby backticks are refused.
+  - `shift`/`mapfile`/`read < <(…)` bindings now refuse `.git`.
+  - Dry runs through a function's `"$@"` or `bash -c '…' _ ARGS` are allowed.
+  - `command f`/`builtin f` are allowed (they bypass the function).
+  - `git -C "$1"`/`cd "$1"` into another repository are allowed.
+  - The `(dirname/basename "$PWD")` substitutions are refused.
+  - `cd .git; touch/mkdir` are refused.
+- In the session-6 probe set, `touch .git/index` is now refused (F5).
+
+**Round-6 re-run.** 1,656 unique rows across `r6_{base,base2,f14,f2,pipe,res,xopt}`, run with the prober's fixture.
+- **1,150 refused and 433 allowed as the prober expected.**
+- **61 allowed where the prober expected a refusal:**
+  - `git gc`/`repack` in any spelling (13): content-preserving maintenance, kept allowed since session 7.
+  - Three-level function nesting (5): v1.0.x.
+  - F15 resolver edges (≈14): `${@: -1}`, `${!#}`, `local -n r=1`, `d=$(echo "$1")`, `printf -v "$1"`, `read -r "$1"`, `${X}.git` with X unset, `.git(){ …$FUNCNAME; }`.
+  - Unresolvable function arguments (`f "$UNKNOWN"`, `f "$(cat list)"`) and positionals outside any call (`f "$1"`, `f "$@"`, which are empty): unresolvable stays allowed.
+  - `command f .git` (the function is bypassed and `f` is not a command).
+  - `f(){ …; } && f .git`: shfmt, the parser of record, reads one function definition whose body includes the `&&`, so nothing runs.
+  - `echo .git | read -r l; rm -rf "$l"`: in bash the read is a pipeline subshell, so `$l` is empty.
+  - `{ echo rm; echo -rf; echo .git; } | xargs`: xargs with no command echoes.
+  - `echo build | xargs -I {} rm -rf {}`: the literal item is `build`.
+  - `echo 'npm test' | xargs -d '\n' -I{} sh -c '{}'`: the literal item is `npm test`.
+  - Producers whose output the guard cannot read (`find . -name HEAD`, `git rev-parse --git-path/--git-dir`, `basename $PWD`, a `while` loop that echoes): v1.0.x.
+  - `cd .git; bash` with no script: v1.0.x.
+- **12 refused where the prober expected allow:**
+  - Unknown producer into a recursive rm (`find … | xargs rm -rf`, `cat list | while read d; do rm -rf "$d"; done`, `cd my.git; ls | xargs rm -rf`): rule 2.
+  - `echo 'npm test' | sed … | bash`: the recorded trade-off.
+  - `X='npm test'; echo "$X" | bash` and `"$X"` with spaces: a command word that resolves to several words is not split, so stays unjudged.
+  - `f(){ rm -rf "$1"; }; f "*"`: quoting is not tracked through a call.
+  - `echo x | xargs -I{} git config alias.x '!{}'`.
+  - `echo .git | sed 's/\.git/build/' | xargs rm -rf`: a transformed stdin.
+  - `git -C "$1"` into a directory the fixture does not have.
+- **The corpus: `REVIEW_S10`** — 58 named rows in both directions, plus `tests/fixtures/guard-review-s10.json`:
+  1,655 rows, of which 73 disagree with the prober and 1 depends on the prober's tree.
+- **Earlier sets:** the 411 old verdicts, `REVIEW_GUARD`/`S6`/`S7`/`S8`/`S9` all pass, with the declared changes
+  above. `r5_ord`: the same 2 refusals as session 9. `ord.txt` is 25/25 allowed.
+
+**This closes the guard work for v1.0.0.** The v1.0.x list:
+- F13: extglob, POSIX classes and globstar `.git` matchers.
+- F15: resolver edges (slices, `${!#}`, sparse/associative arrays, `read a b`, `local -n` to a positional, substitutions inside assignments, `$FUNCNAME`, dynamic `printf -v`/`read` names).
+- F16: `GIT_TRACE*`/`GIT_REDIRECT_*` targets.
+- F17: other git porcelains and `coreutils --coreutils-prog=`; paths outside the repository are the container's.
+- Three-level function nesting.
+- Producers whose output the guard cannot read (`git rev-parse --git-dir`, `find . -name HEAD`).
+
+The guard is defence in depth behind the push backstop and the protected target branch.
+
+**Verification (session 10).** The gate modules (`test_hook_corpus test_guard_scope test_loop_owns_commits
+test_boundary_state test_turn_c1`): vendored `Ran 276 — OK (skipped=19)`, pinned `Ran 276 — OK (skipped=19)`. The
+whole suite once: `Ran 1950 tests in 1278.069s — OK (skipped=28)`. `enrich-project.py --self-check` run after this
+record's commit (the new fixture is under `tests/**`).
+
+**Size.** `wc -l phasekit_core/*.py` 13,641 (session 9: 13,291); code-only 10,814 (+315, all `hooks.py`).
