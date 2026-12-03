@@ -111,6 +111,7 @@ phasekit container build|setup|run|shell   # the container commands for this pro
 phasekit verify                  # run this project's gate exactly as the loop's commit will (a green run is reused)
 phasekit verify --in-runner --tier fast --json   # MEASURE the gate in the runner image (supervisors; never reused by the loop)
 phasekit land --in-runner --json                 # LAND a stranded verdict artifact: the loop's recovery-only pass in the runner image
+# (inside a loop turn the MODEL calls `phasekit land`: the loop runs the gate as the landing will — docs/EXECUTION_MODES.md)
 phasekit scope [--phase P]       # what this iteration (or one phase) changed, from its base and evidence
 phasekit facts [--json]          # the facts phasekit declares for downstream tests
 phasekit tests [--json]          # test-suite hygiene: tier time vs budget, waiting/slowest files, criterion-named suites (`tests measure`: per-file runs, nightly)
@@ -337,7 +338,7 @@ Agent definitions live in the engine's `.claude/agents/`. In a pinned project th
 
 ### Safety hooks
 
-The `deny-dangerous-commands` command guard runs as a `PreToolUse` hook on every `Bash` call, interactive or autonomous (hooks still run under `bypassPermissions`). In every session it refuses the destructive commands — `git reset --hard`, `git clean -fd`, force or ref-deleting pushes, tag deletion/overwrite, `sudo`, `shred`, a recursive `rm` of the repository root or its `.git`. Under the loop it also refuses every git write to the repository and any `git push` (the loop owns every commit); an interactive session may push and commit normally. See the engine's `docs/QUALITY_GATES.md` "The loop owns every commit". Two more hooks complete the set: `require-verdict` (Stop) and `wrapup-nudge` (PreToolUse and PostToolUse; since v0.28.0 also the session clock). (`compact-reanchor`, a SessionStart hook for compacted sessions, was retired in v0.29.0: it fired 0 times in 574 session logs, and the loop's fresh-turn architecture re-anchors every turn from the prompt.)
+The `deny-dangerous-commands` command guard runs as a `PreToolUse` hook on every `Bash` call, interactive or autonomous (hooks still run under `bypassPermissions`). In every session it refuses the destructive commands — `git reset --hard`, `git clean -fd`, force or ref-deleting pushes, tag deletion/overwrite, `sudo`, `shred`, a recursive `rm` of the repository root or its `.git`. Under the loop it also refuses every git write to the repository and any `git push` (the loop owns every commit); an interactive session may push and commit normally. See the engine's `docs/QUALITY_GATES.md` "The loop owns every commit". One more hook completes the set: `wrapup-nudge` (PreToolUse and PostToolUse; since v0.28.0 also the session clock). (`require-verdict`, the Stop hook that refused a session ending without a verdict, is retired with C1: the verdict is the turn's structured output — docs/EXECUTION_MODES.md.) (`compact-reanchor`, a SessionStart hook for compacted sessions, was retired in v0.29.0: it fired 0 times in 574 session logs, and the loop's fresh-turn architecture re-anchors every turn from the prompt.)
 
 In a pinned project the hooks come from the **plugin**, not from `.claude/settings.json`:
 
@@ -372,7 +373,7 @@ The phasekit repository is the engine (an engine in the store is a read-only cop
   CLAUDE.md                       # phasekit's own Claude instructions
   settings.json                   # phasekit's own settings + hooks
   agents/                         # subagent role definitions (9 agents)
-  hooks/                          # deny-dangerous-commands, require-verdict, wrapup-nudge
+  hooks/                          # deny-dangerous-commands, wrapup-nudge
   skills/autonomous-product-builder/  # packaged workflow skill
 .claude-plugin/marketplace.json   # the directory marketplace the plugin installs from
 plugin/                           # the Claude Code plugin: hooks.json, run-hook.sh, agents (links into .claude/)

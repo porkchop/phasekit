@@ -182,9 +182,11 @@ def phasekit_verify(args, invoker="model"):
     """phasekit_verify (5564-5743). invoker "model" is `phasekit verify`
     (spends no breaker attempt, memoised only in the loop's environment);
     "land" is the loop serving `phasekit land` in its own process (design
-    §4.3): the loop's gate — footprint restored, the memo on green,
-    phase-verify-failed.json on red — and no 600 s skip (the wait is the
-    loop's, not a tool call's)."""
+    §4.3): the loop's gate — the memo on green, phase-verify-failed.json
+    and a breaker attempt on red — and no 600 s skip (the wait is the loop's,
+    not a tool call's). C1 stage 4 (design §5.2): report-only while the model
+    is alive — the footprint is reported, never restored; no gate_pending, no
+    LAST_GATE_RED; the spent breaker is blocked at turn end (gate.py)."""
     req = ""
     i = 0
     while i < len(args):
