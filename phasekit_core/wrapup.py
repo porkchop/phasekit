@@ -51,6 +51,19 @@ def write_provisional_handoff(it):
     })
 
 
+def promote_deadman_baton():
+    """The dead-man promotion at loop start (run-until-done.sh 8160-8172): a
+    session-interrupted.json that survived to this start is promoted into the
+    baton slot, unless a real wrap-up baton exists (it wins)."""
+    si, sh = S.art("session-interrupted.json"), S.art("session-handoff.json")
+    if os.path.isfile(si):
+        if os.path.isfile(sh):
+            rm_f(si)
+        else:
+            os.replace(si, sh)
+            err("run-until-done: promoted the previous session's dead-man baton to session-handoff.json (that session ended without concluding its iteration)")
+
+
 def clear_provisional_handoff_on_exit():
     """clear_provisional_handoff_on_exit (2692-2714)."""
     f = S.art("session-interrupted.json")

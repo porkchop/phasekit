@@ -393,13 +393,7 @@ def _body(first, rest):
         os.environ["PHASEKIT_BLOCKER_DECISION"] = "1"
         out("run-until-done: an operator decision answers the standing blocker (artifacts/blocker-resolution.json is newer than phase-blocked.json) — read to the session with its prompt")
     os.environ["PHASEKIT_ITER_MARKER"] = S.ITER_START_MARKER
-    si, sh = S.art("session-interrupted.json"), S.art("session-handoff.json")
-    if os.path.isfile(si):
-        if os.path.isfile(sh):
-            rm_f(si)
-        else:
-            os.replace(si, sh)
-            err("run-until-done: promoted the previous session's dead-man baton to session-handoff.json (that session ended without concluding its iteration)")
+    wrapup.promote_deadman_baton()
     S.PENDING_COMMIT_RETRY = ""
     S.WRAPUP_SENTINEL = os.environ.get("PHASEKIT_WRAPUP_SENTINEL", "") or S.art("wrapup-requested")
     S.WRAPUP_UNVERIFIED = 0

@@ -40,53 +40,26 @@ from _layout import engine_dir_for
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOOP_SCRIPT = REPO_ROOT / "scripts" / "run-until-done.sh"
 
-SOURCE = LOOP_SCRIPT.read_text()
+# C1 stage 2: the loop is phasekit_core. The white-box tests run the PORTED
+# functions (watchdog.compute_wrapup_lead, wrapup.deadline_lastresort_commit)
+# in a fresh process in the scratch repo (tests/_core_bridge.py call_core),
+# with the same fixtures and assertions; the structural pins read the ported
+# source (docs/c1/STAGE2.md mapping table).
+import inspect
+import sys
 
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import loop as core_loop, watchdog as core_watchdog, wrapup as core_wrapup  # noqa: E402
+from phasekit_core.ctx import TRANSIENT_SIGNALS, HIDDEN_TRANSIENTS  # noqa: E402
+from _core_bridge import call_core, result_of  # noqa: E402
+
+SOURCE = "".join(inspect.getsource(m) for m in (core_loop, core_watchdog, core_wrapup))
 SIX_KEYS = {"stopped_at_phase", "in_flight", "verified", "next_step", "note", "ts"}
-
-
-def _extract(pattern_start, pattern_end):
-    lines = SOURCE.splitlines()
-    out, taking = [], False
-    for line in lines:
-        if not taking and re.match(pattern_start, line):
-            taking = True
-        if taking:
-            out.append(line)
-            if len(out) > 1 and re.match(pattern_end, line):
-                return "\n".join(out)
-    raise AssertionError(f"could not extract {pattern_start!r} from the loop")
-
-
-LEAD_FN = _extract(r"^compute_wrapup_lead\(\) \{", r"^\}")
-
-
-def _extract_between(start_re, end_re):
-    lines = SOURCE.splitlines()
-    out, taking = [], False
-    for line in lines:
-        if not taking and re.match(start_re, line):
-            taking = True
-        if taking:
-            if re.match(end_re, line):
-                return "\n".join(out)
-            out.append(line)
-    raise AssertionError(f"could not extract {start_re!r} from the loop")
-
-
-# v0.18.0: the lead is measured — the cost-model block the formula reads
-# (resolved per test, so a loop without one fails these tests, not the module).
-def _cost_block():
-    try:
-        return _extract_between(r"^# --- cost model \(v0\.18\.0\)", r"^# --- Deadline watchdog")
-    except AssertionError:
-        return ""
-COMMIT_FN = _extract(r"^deadline_lastresort_commit\(\) \{", r"^\}")
-DISARM_FN = _extract(r"^_disarm_deploy_artifact\(\) \{", r"^\}")
-UNSTAGE_FN = _extract(r"^unstage_transient_adds\(\) \{", r"^\}")
-# The transient list the unstage helper iterates — extracted so a rename
-# there breaks here rather than silently testing nothing.
-TRANSIENTS_ARR = _extract(r"^TRANSIENT_SIGNALS=\(", r"^\)")
+COMMIT_FN = inspect.getsource(core_wrapup.deadline_lastresort_commit)
+DISARM_FN = inspect.getsource(core_wrapup._disarm_deploy_artifact)
+WRAPUP_FN = inspect.getsource(core_wrapup.wrapup_commit)
+ARM_FN = inspect.getsource(core_watchdog.arm_deadline_watchdog)
+TRAP_FN = inspect.getsource(core_loop.exit_trap)
 
 
 def _bash(script, cwd=None, env=None):
@@ -143,10 +116,10 @@ class ComputeWrapupLead(unittest.TestCase):
             env["PHASEKIT_WRAPUP_LEAD_SECONDS"] = str(override)
         if lastresort is not None:
             env["PHASEKIT_LASTRESORT_LEAD_SECONDS"] = str(lastresort)
-        r = _bash(f'ARTIFACTS_DIR="{self.artifacts}"\nITERATION_MODE="{mode}"\n{_cost_block()}\n{LEAD_FN}\n'
-                  f"compute_wrapup_lead {span}", env=env)
+        r = call_core("watchdog.compute_wrapup_lead", span, cwd=self.tmp, env=env,
+                      state={"ARTIFACTS_DIR": str(self.artifacts), "ITERATION_MODE": mode, "print_result": 1})
         self.assertEqual(r.returncode, 0, r.stderr)
-        lead, ty, uncapped, cap = (int(x) for x in r.stdout.split())
+        lead, ty, uncapped, cap = (int(x) for x in result_of(r).split())
         return lead, ty, uncapped, cap
 
     def test_the_lead_derives_from_the_cost_ledger_within_floor_and_cap(self):
@@ -233,24 +206,11 @@ class LastResortCommit(unittest.TestCase):
         # these tests never saw run 682's `artifact_never_landed: command not
         # found`. The block runs for real, with exactly the function set the
         # fork inherits, in LastResortCommitAsTheForkSeesIt below.
-        script = "\n".join(
-            [
-                "set -euo pipefail",
-                f'ENGINE_DIR="{engine_dir_for(self.dir)}"', f'ROOT_DIR="{self.dir}"',
-                f'ARTIFACTS_DIR="{self.artifacts}"',
-                f'WRAPUP_SENTINEL="{self.artifacts}/wrapup-requested"',
-                TRANSIENTS_ARR,
-                UNSTAGE_FN,
-                COMMIT_FN,
-                DISARM_FN,
-                # v0.18.0 trailers: stubbed here (this prelude is the narrow
-                # v0.13.x set); LastResortCommitAsTheForkSeesIt runs the real ones.
-                'phasekit_trailers() { echo "Phasekit-Kind: $1"; }',
-                "_wip_phase_source() { :; }",
-                "deadline_lastresort_commit",
-            ]
-        )
-        return _bash(script, cwd=self.dir)
+        # C1: the real trailers and _wip_phase_source run (the narrow bash
+        # prelude stubbed them).
+        return call_core("wrapup.deadline_lastresort_commit", cwd=self.dir,
+                         state={"ENGINE_DIR": str(engine_dir_for(self.dir)),
+                                "WRAPUP_SENTINEL": f"{self.artifacts}/wrapup-requested"})
 
     def _git(self, *args):
         return subprocess.run(
@@ -496,39 +456,38 @@ class ReviewFindings0131(unittest.TestCase):
         # Finding 2's gate: the staged-clean check on the two artifact paths
         # exists and guards the commit.
         self.assertIn("ready-to-deploy.json", COMMIT_FN)
-        self.assertIn("git diff --cached --quiet -- \\", COMMIT_FN)
+        self.assertIn('"diff", "--cached", "--quiet", "--"', COMMIT_FN)
         # And the disarm is INSIDE the retry loop: it appears after the
         # `git add -A` line within the loop body.
-        add_at = COMMIT_FN.index("git add -A")
-        self.assertIn("_disarm_deploy_artifact ready-to-deploy.json", COMMIT_FN[add_at:])
+        add_at = COMMIT_FN.index('"add", "-A"')
+        self.assertIn('_disarm_deploy_artifact("ready-to-deploy.json")', COMMIT_FN[add_at:])
         # v0.18.0: the keep-out is an unstage — no checkout of the path, no rm
         # of a parseable file.
-        self.assertIn('git reset -q -- "$p"', DISARM_FN)
+        self.assertIn('git("reset", "-q", "--", p)', DISARM_FN)
 
     def test_phase2_stands_down_when_wrapup_is_in_progress(self):
         # Finding 1: mutual exclusion via the marker, checked before the
         # last-resort commit; the marker is transient and iteration-cleared.
         self.assertIn('.wrapup-in-progress', SOURCE)
-        arm_fn = _extract(r"^arm_deadline_watchdog\(\) \{", r"^\}")
-        self.assertIn("standing down", arm_fn)
-        self.assertIn('".wrapup-in-progress"', _extract(r"^TRANSIENT_SIGNALS=\(", r"^\)"))
-        self.assertIn('".wrapup-in-progress"', _extract(r"^HIDDEN_TRANSIENTS=\(", r"^\)"))
-        self.assertIn('rm -f "$ARTIFACTS_DIR/.wrapup-in-progress"', SOURCE)
+        self.assertIn("standing down", inspect.getsource(core_watchdog._child))
+        self.assertIn(".wrapup-in-progress", TRANSIENT_SIGNALS)
+        self.assertIn(".wrapup-in-progress", HIDDEN_TRANSIENTS)
+        self.assertIn('rm_f(S.art(".wrapup-in-progress"))', SOURCE)
 
     def test_wrapup_commit_survives_a_stolen_index(self):
         # Finding 1 interleave (b): the wrap-up's commit is tolerant — a
         # failure must not propagate under set -e.
-        wrapup = _extract(r"^wrapup_commit\(\) \{", r"^\}")
-        self.assertIn('touch "$ARTIFACTS_DIR/.wrapup-in-progress"', wrapup)
-        self.assertIn("if ! git commit -m", wrapup)
-        self.assertNotIn("\n  git commit -m", wrapup)
+        wrapup = WRAPUP_FN
+        self.assertIn('with open(S.art(".wrapup-in-progress"), "a")', wrapup)
+        self.assertIn('r = git("commit", "-m"', wrapup)
+        self.assertNotIn("check=True", wrapup)
 
     def test_the_exit_trap_reaps_the_watchdog_before_clearing_the_baton(self):
         # Finding 4: kill alone is asynchronous; wait makes the ordering real.
-        trap_fn = _extract(r"^run_until_done_exit_trap\(\) \{", r"^\}")
-        self.assertIn('wait "$DEADLINE_WATCHDOG_PID"', trap_fn)
+        trap_fn = TRAP_FN
+        self.assertIn("os.waitpid(pid, 0)", inspect.getsource(core_watchdog.stop))
         self.assertLess(
-            trap_fn.index("wait"), trap_fn.index("clear_provisional_handoff_on_exit")
+            trap_fn.index("watchdog.stop()"), trap_fn.index("clear_provisional_handoff_on_exit")
         )
 
 
@@ -536,21 +495,18 @@ class WatchdogWiring(unittest.TestCase):
     """Cheap structural pins: the loop arms it, the trap kills it."""
 
     def test_the_loop_arms_the_watchdog_when_a_deadline_exists(self):
-        self.assertIn('arm_deadline_watchdog "$SESSION_DEADLINE"', SOURCE)
+        self.assertIn("watchdog.arm_deadline_watchdog(int(S.SESSION_DEADLINE))", inspect.getsource(core_loop._body))
 
     def test_the_exit_trap_kills_the_watchdog_and_keeps_the_baton_clear(self):
-        self.assertIn("trap run_until_done_exit_trap EXIT", SOURCE)
-        trap_fn = _extract(r"^run_until_done_exit_trap\(\) \{", r"^\}")
-        self.assertIn("DEADLINE_WATCHDOG_PID", trap_fn)
-        self.assertIn("clear_provisional_handoff_on_exit", trap_fn)
-        # The old single-purpose trap must not ALSO be registered — one EXIT
-        # trap per shell; a second registration would silently replace this
-        # one.
-        self.assertNotIn("trap clear_provisional_handoff_on_exit EXIT", SOURCE)
+        main = inspect.getsource(core_loop.main)
+        self.assertIn("finally:\n        exit_trap()", main)
+        self.assertIn("watchdog.stop()", TRAP_FN)
+        self.assertIn("clear_provisional_handoff_on_exit", TRAP_FN)
+        # One exit path: nothing else registers the baton-clear on exit.
+        self.assertEqual(SOURCE.count("wrapup.clear_provisional_handoff_on_exit()"), 1)
 
     def test_the_sentinel_touch_is_idempotent_with_the_supervisors(self):
-        arm_fn = _extract(r"^arm_deadline_watchdog\(\) \{", r"^\}")
-        self.assertIn('[[ ! -f "$WRAPUP_SENTINEL" ]]', arm_fn)
+        self.assertIn("if not os.path.isfile(S.WRAPUP_SENTINEL):", inspect.getsource(core_watchdog._child))
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +617,10 @@ def definitions_before_arm(source):
     return "\n".join(body for start, body in sorted(funcs.values()) if start < arm)
 
 
+@unittest.skip("C1 stage 3: a bash-only hazard — functions defined after the watchdog's fork are invisible to the "
+               "forked subshell; the watchdog child is a fork of the whole Python module (C1-DEVIATION 6), so "
+               "there is no definition order to pin. Retired with the bash at stage 5; LastResortCommitAsTheForkSeesIt "
+               "keeps the behaviour (the kill path runs the ported functions).")
 class ForkVisibility(unittest.TestCase):
     """The call-graph pin (v0.14.6)."""
 
@@ -731,17 +691,11 @@ class LastResortCommitAsTheForkSeesIt(unittest.TestCase):
         self.tearDown = lambda: LastResortCommit.tearDown(self)
 
     def _run_as_fork(self, source=SOURCE):
-        script = "\n".join([
-            "set -euo pipefail",
-            f'ENGINE_DIR="{engine_dir_for(self.dir)}"', f'ROOT_DIR="{self.dir}"',
-            f'ARTIFACTS_DIR="{self.artifacts}"',
-            f'WRAPUP_SENTINEL="{self.artifacts}/wrapup-requested"',
-            f'BOUNDARY_STATE_FILE="{self.artifacts}/boundary-state.json"',
-            TRANSIENTS_ARR,
-            definitions_before_arm(source),
-            "deadline_lastresort_commit kill",
-        ])
-        return _bash(script, cwd=self.dir)
+        # C1: the kill path as the watchdog child runs it — the ported
+        # function with the whole package importable, mode "kill".
+        return call_core("wrapup.deadline_lastresort_commit", "kill", cwd=self.dir,
+                         state={"ENGINE_DIR": str(engine_dir_for(self.dir)),
+                                "WRAPUP_SENTINEL": f"{self.artifacts}/wrapup-requested"})
 
     def test_a_keyless_deferral_on_an_unlanded_approval_is_keyed_through_the_kill_path(self):
         (self.root / "src.txt").write_text("v1\n")

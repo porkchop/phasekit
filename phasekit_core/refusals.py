@@ -73,7 +73,8 @@ def deferral_shape_refusals():
             continue
         files.append((p, obj))
     if not files:
-        return ""
+        # the not-an-array lines are the bash's `echo`s, printed before this return
+        return "\n".join(lines)
     try:
         base = commit._ledger_base(quiet=True)
     except Exception:  # noqa: BLE001 — the bash's `2>/dev/null || true`
@@ -261,6 +262,9 @@ def landing_refusals():
     ]
 
 
+LEARNINGS_BUDGET_BYTES = 12288   # run-until-done.sh LEARNINGS_BUDGET_BYTES (v0.19.5)
+
+
 def rotate_learnings():
     """rotate_learnings (1886-2091): guard only in stage 1."""
     active = os.path.join(S.ROOT_DIR, "docs/LEARNINGS.md")
@@ -270,7 +274,7 @@ def rotate_learnings():
         sz = os.path.getsize(active)
     except OSError:
         return
-    if sz <= 12288:
+    if sz <= LEARNINGS_BUDGET_BYTES:
         return
     _not_ported("rotate_learnings", "docs/LEARNINGS.md is over its 12288-byte budget")
 

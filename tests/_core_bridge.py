@@ -42,7 +42,136 @@ def _write_recs(path, recs):
             fh.write(("%s\t%s\0" % (xy, p)).encode("utf-8", "surrogateescape"))
 
 
+# --- the generic call (C1 stage 2) -------------------------------------------------
+# White-box tests that ran ONE bash function in a scratch repo now run the
+# ported function the same way: a fresh process, the repo as cwd, the bash
+# globals it read set on S, its stdout/stderr and exit status returned.
+STATE_INT = {"VERIFY_MAX_ATTEMPTS", "LAST_GATE_RED", "TOOK_CONTROL", "WRAPUP_UNVERIFIED",
+             "COMPLETION_COMMIT_IN_PROGRESS", "BRANCH_INTEGRITY_BLOCKED", "LANDING_DEPTH"}
+
+
+def call_core(func, *args, cwd, state=None, env=None, timeout=120):
+    """Run phasekit_core.<module>.<fn>(*args) (func = "module.fn") in a fresh
+    process with cwd = the repo; state = {S attribute: value} (ROOT_DIR and
+    ARTIFACTS_DIR default from cwd). Returns subprocess.CompletedProcess:
+    returncode = the function's (True/None -> 0, False -> 1, an int as is,
+    LoopExit -> its code); the return value is printed on stdout's LAST line
+    after the marker `__core_result__ ` when print_result is in state."""
+    import json
+    import subprocess
+    st = {"ROOT_DIR": str(cwd), "ARTIFACTS_DIR": os.path.join(str(cwd), "artifacts")}
+    st.update(state or {})
+    e = dict(os.environ)
+    e.update(env or {})
+    return subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--call",
+                           json.dumps({"func": func, "args": list(args), "state": st})],
+                          cwd=str(cwd), env=e, capture_output=True, text=True, timeout=timeout)
+
+
+def _call(spec):
+    import importlib
+    import json
+    from phasekit_core.landing import LoopExit
+    d = json.loads(spec)
+    for k, v in d["state"].items():
+        if k == "print_result":
+            continue
+        setattr(S, k, int(v) if k in STATE_INT and str(v).isdigit() else v)
+    mod, fn = d["func"].rsplit(".", 1)
+    f = getattr(importlib.import_module("phasekit_core." + mod), fn)
+    try:
+        r = f(*d["args"])
+    except LoopExit as e:
+        return e.code
+    finally:
+        sys.stdout.flush()
+    if d["state"].get("print_result"):
+        if isinstance(r, (tuple, list)):
+            print("__core_result__ " + " ".join(str(x) for x in r))
+        else:
+            print("__core_result__ %s" % ("" if r is None else r))
+        return 0
+    if r is None or r is True:
+        return 0
+    if r is False:
+        return 1
+    if isinstance(r, int):
+        return r
+    return 0
+
+
+def result_of(cp):
+    """The printed return value of a call_core(..., state={"print_result": 1})."""
+    for line in reversed(cp.stdout.splitlines()):
+        if line.startswith("__core_result__ "):
+            return line[len("__core_result__ "):]
+    raise AssertionError("no result: " + cp.stdout + cp.stderr)
+
+
+# --- the bash prelude (C1 stage 2) ------------------------------------------------
+# Tests whose bodies are bash scripts calling the loop's functions by name keep
+# their bodies: each name becomes a bash function that runs the PORTED Python
+# function through this file. The bash globals the functions read are exported
+# to it; the globals they set come back (sourced) after the call.
+BASH_GLOBALS = ("ROOT_DIR", "ARTIFACTS_DIR", "ENGINE_DIR", "SQUASH_TARGET", "ITERATION_MODE",
+                "VERIFY_MAX_ATTEMPTS", "BRANCH_INTEGRITY_BLOCKED", "WRAPUP_SENTINEL", "ITER_START_MARKER",
+                "LAST_GATE_RED", "WRAPUP_UNVERIFIED", "TOOK_CONTROL", "PENDING_COMMIT_RETRY")
+BASH_WRITEBACK = ("BRANCH_INTEGRITY_BLOCKED", "LAST_GATE_RED", "WRAPUP_UNVERIFIED")
+
+
+def bash_prelude(funcs):
+    """funcs = {bash name: "module.fn"} -> bash function definitions."""
+    me = str(Path(__file__).resolve())
+    out = ["__pk_core() { local __o __rc; __o=\"$(mktemp)\"; export %s 2>/dev/null; "
+           "python3 -B '%s' --bash \"$1\" \"$__o\" \"${@:2}\"; __rc=$?; "
+           "source \"$__o\" 2>/dev/null; rm -f \"$__o\"; return $__rc; }" % (" ".join(BASH_GLOBALS), me)]
+    for name, target in funcs.items():
+        out.append('%s() { __pk_core %s "$@"; }' % (name, target))
+    return "\n".join(out) + "\n"
+
+
+def _bash_call(target, outfile, args):
+    import importlib
+    from phasekit_core.landing import LoopExit
+    for k in BASH_GLOBALS:
+        v = os.environ.get(k)
+        if v is not None:
+            setattr(S, k, int(v) if k in STATE_INT and v.isdigit() else v)
+    if not S.ARTIFACTS_DIR and S.ROOT_DIR:
+        S.ARTIFACTS_DIR = os.path.join(S.ROOT_DIR, "artifacts")
+    if os.environ.get("PK_BRIDGE_VERIFY_STUB") == "1":
+        # test_branch_squash's VERIFY_STUB: a call log and a scripted verdict.
+        from phasekit_core import gate as _g, commit as _c
+
+        def _stub():
+            os.makedirs(os.path.join(S.ARTIFACTS_DIR, "logs"), exist_ok=True)
+            with open(os.path.join(S.ARTIFACTS_DIR, "logs", "verify-calls"), "a") as fh:
+                fh.write("verify-stub called\n")
+            return os.environ.get("VERIFY_STUB_RC", "0") == "0"
+        _g.run_verify_gate = _stub
+        _c.print_json_summary = lambda p: sys.stdout.write(open(p).read())
+    mod, fn = target.rsplit(".", 1)
+    f = getattr(importlib.import_module("phasekit_core." + mod), fn)
+    conv = [int(a) if a.isdigit() else a for a in args]
+    try:
+        r = f(*conv)
+        rc = 0 if (r is None or r is True) else 1 if r is False else r if isinstance(r, int) else 0
+        if isinstance(r, str):
+            sys.stdout.write(r + ("\n" if r else ""))
+    except LoopExit as e:
+        rc = e.code
+    sys.stdout.flush()
+    with open(outfile, "w") as fh:
+        for k in BASH_WRITEBACK:
+            fh.write("%s=%s\n" % (k, getattr(S, k)))
+    return rc
+
+
 def main(argv):
+    if argv and argv[0] == "--call":
+        return _call(argv[1])
+    if argv and argv[0] == "--bash":
+        return _bash_call(argv[1], argv[2], argv[3:])
     S.ROOT_DIR = os.environ["ROOT_DIR"]
     S.ARTIFACTS_DIR = os.environ.get("ARTIFACTS_DIR") or os.path.join(S.ROOT_DIR, "artifacts")
     S.ENGINE_DIR = os.environ.get("ENGINE_DIR") or S.ROOT_DIR
