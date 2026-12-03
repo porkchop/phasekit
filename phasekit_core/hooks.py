@@ -296,10 +296,24 @@ def word(node, data, braces=True):
     if node is None:
         return W("", True)
     parts, lit, chunks = [], True, []
+    short = [None]      # session 8: the index of a `$NAME` part a name character may follow ("$D"t)
+
+    def lit_after(text):
+        if short[0] is not None and text[:1] and (text[0].isalnum() or text[0] == "_"):
+            i = short[0]
+            parts[i] = "${" + parts[i][1:] + "}"
+        short[0] = None
+
+    def exp(q):
+        v = _src(q, data)
+        parts.append(v)
+        short[0] = len(parts) - 1 if q.get("Type") == "ParamExp" and q.get("Short") else None
+        return v
     for p in node.get("Parts") or []:
         t = p.get("Type")
         if t == "Lit":
             raw = p.get("Value", "")
+            lit_after(_unescape(raw))
             parts.append(_unescape(raw))
             k = 0
             while k < len(raw):
@@ -313,21 +327,22 @@ def word(node, data, braces=True):
         elif t == "SglQuoted":
             v = p.get("Value", "")
             v = _ansi_c(v) if p.get("Dollar") else v
+            lit_after(v)
             parts.append(v)
             chunks.extend((c, False) for c in v)
         elif t == "DblQuoted":
             for q in p.get("Parts") or []:
                 if q.get("Type") == "Lit":
                     v = _unescape(q.get("Value", ""), dq=True)
+                    lit_after(v)
                     chunks.extend((c, False) for c in v)
+                    parts.append(v)
                 else:
-                    v = _src(q, data)
+                    v = exp(q)
                     chunks.append((v, None))
                     lit = False
-                parts.append(v)
         else:
-            v = _src(p, data)
-            parts.append(v)
+            v = exp(p)
             chunks.append((v, None))
             lit = False
     w = W("".join(parts), lit)
@@ -469,7 +484,7 @@ def unwrap(words, env):
                         split = shlex.split(split_arg)
                     except ValueError:
                         split = split_arg.split()
-                    words = words[:j] + [W(s) for s in split] + words[j + drop:]
+                    words = words[:j] + [W(x, "$" not in x) for x in split] + words[j + drop:]
                     continue
                 if a in ("-C", "--chdir") and j + 1 < len(words):
                     env["__CWD__"] = words[j + 1]; j += 2; continue
@@ -540,7 +555,48 @@ def unwrap(words, env):
         if b == "timeout":
             words = words[skip_opts(words, 1, ("-s", "-k", "--signal", "--kill-after")) + 1:]; continue
         if b == "flock":
-            words = words[skip_opts(words, 1, ("-w", "-E", "--timeout", "--conflict-exit-code")) + 1:]; continue
+            words = words[skip_opts(words, 1, ("-w", "-E", "--timeout", "--conflict-exit-code")) + 1:]
+            if words[:1] in (["-c"], ["--command"]):        # session 8: `flock L -c 'cmd'`
+                return _as_body(words[1:2]) if len(words) > 1 else []
+            continue
+        # --- session 8: the enumerable wrappers (so a refusal names the real command) ---
+        if b in ("linux32", "linux64", "ts", "tsp", "proot", "firejail", "caffeinate", "xvfb-run",
+                 "dbus-run-session", "ssh-agent", "valgrind", "faketime", "numactl", "setpriv", "prlimit",
+                 "chpst", "nsenter", "strace", "ltrace", "taskset", "chrt", "setarch"):
+            j = skip_opts(words, 1, WRAPPER_OPT_ARG.get(b, ()))
+            if b == "faketime" or b == "chrt" or b == "setarch" or \
+                    (b == "taskset" and not set(words[1:j]) & {"-p", "-c", "--cpu-list", "--pid"}):
+                j += 1      # the timestamp, the priority, the arch, the mask
+            if j < len(words) and words[j] == "--":
+                j += 1
+            words = words[j:]; continue
+        if b == "gdb":
+            if "--args" in words:
+                words = words[words.index("--args") + 1:]; continue
+            return []
+        if b in ("su", "runuser", "sg", "script"):
+            body = None
+            for k, a in enumerate(words[1:], 1):
+                if a in ("-c", "--command") and k + 1 < len(words):
+                    body = words[k + 1]; break
+                if a.startswith("--command="):
+                    body = W(a.split("=", 1)[1], getattr(a, "lit", True)); break
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:] and b in ("script", "su") \
+                        and k + 1 < len(words):
+                    body = words[k + 1]; break
+            if body is not None:
+                return _as_body([body])
+            if b == "runuser" and "--" in words:
+                words = words[words.index("--") + 1:]; continue
+            if b == "sg" and len(words) >= 3 and not words[1].startswith("-"):
+                return _as_body(words[2:3])
+            return []
+        if b == "expect":
+            for k, a in enumerate(words[1:], 1):
+                if a == "-c" and k + 1 < len(words):
+                    m = re.search(r"\bspawn\s+([^;\n]*)", str(words[k + 1]))
+                    return _as_body([W(m.group(1), getattr(words[k + 1], "lit", True))]) if m else []
+            return []
         if b == "xargs":
             env["__XARGS__"] = "1"
             for k, a in enumerate(words[1:], 1):     # session 7: the -I/-i/--replace placeholder
@@ -557,12 +613,41 @@ def unwrap(words, env):
                 elif not a.startswith("-"):
                     break
             words = words[skip_opts(words, 1, ("-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E", "--max-args",
-                                               "--max-procs", "--delimiter", "--arg-file")):]; continue
+                                               "--max-procs", "--delimiter", "--arg-file")):]
+            # session 8: what xargs fills from stdin is STDIN_MARK — the placeholder's place,
+            # else one appended argument (no command at all: xargs runs echo)
+            repl = env.get("__XARGS_REPL__")
+            if words and repl:
+                words = [W(str(w).replace(repl, STDIN_MARK), getattr(w, "lit", True) and repl not in w)
+                         if repl in w else w for w in words]
+            elif words and not (os.path.basename(str(words[0])) in SHELLS and str(words[-1]).startswith("-")
+                                and "c" in str(words[-1])[1:]):
+                words = list(words) + [W(STDIN_MARK, False)]
+            continue
         break
     return words
 
 
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+WRAPPER_OPT_ARG = {     # session 8: options that take an argument, per wrapper
+    "strace": ("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b", "-X"),
+    "ltrace": ("-o", "-e", "-p", "-s", "-u", "-a", "-n", "-l"),
+    "nsenter": ("-t", "--target", "-S", "--setuid", "-G", "--setgid", "-r", "-w"),
+    "taskset": ("-c",),
+    "xvfb-run": ("-n", "-s", "-f", "-e", "-p", "-w", "--server-num", "--server-args", "--auth-file",
+                 "--error-file", "--xauth-protocol", "--wait"),
+    "dbus-run-session": ("--config-file", "--dbus-daemon"),
+    "ssh-agent": ("-a", "-E", "-t", "-P", "-O"),
+    "caffeinate": ("-t", "-w"),
+    "chpst": ("-u", "-U", "-e", "-/", "-n", "-l", "-L", "-m", "-d", "-o", "-p", "-f", "-c", "-r", "-t"),
+    "numactl": ("-C", "-N", "-m", "-p", "-i", "--physcpubind", "--cpunodebind", "--membind", "--preferred",
+                "--interleave"),
+    "setpriv": ("--reuid", "--regid", "--groups", "--ruid", "--euid", "--rgid", "--egid", "--inh-caps",
+                "--ambient-caps", "--bounding-set", "--securebits", "--pdeathsig", "--selinux-label",
+                "--apparmor-profile", "--landlock-access", "--landlock-rule"),
+    "firejail": ("--profile", "--name", "--private"),
+    "faketime": ("-f",),
+}
 GIT_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 GIT_CONFIG_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
@@ -594,7 +679,9 @@ GIT_OPT_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--ex
                     "--config-env", "--list-cmds"}
 ALWAYS_WRITES = {"commit", "commit-tree", "add", "stage", "rm", "mv", "reset", "restore", "switch", "merge", "rebase",
                  "cherry-pick", "revert", "am", "pull", "fetch", "update-ref", "update-index", "read-tree",
-                 "checkout-index", "filter-branch", "filter-repo", "fast-import", "prune", "mergetool"}
+                 "checkout-index", "filter-branch", "filter-repo", "fast-import", "prune", "mergetool",
+                 # session 8: the object store and the packed refs are history too
+                 "pack-refs", "write-tree", "mktree", "mktag", "unpack-objects", "index-pack"}
 
 KNOWN_SUBS = {"status", "diff", "log", "show", "grep", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list",
               "cat-file", "describe", "shortlog", "reflog", "merge-base", "name-rev", "for-each-ref", "show-ref",
@@ -639,9 +726,16 @@ def git_writes(sub, rest):
         return None
     opts = [a for a in rest if a.startswith("-")]
     pos = positionals(rest)
-    if sub == "commit" and "--dry-run" in [a for i, a in enumerate(rest)
-                                          if i == 0 or rest[i - 1] not in OPT_ARG]:
-        return None
+    if sub == "commit":     # session 8: options before `--` only, and the last of --dry-run/--no-dry-run wins
+        opts_ = []
+        for i, a in enumerate(rest):
+            if a == "--":
+                break
+            if i == 0 or rest[i - 1] not in OPT_ARG:
+                opts_.append(a)
+        dr = [a for a in opts_ if a in ("--dry-run", "--no-dry-run")]
+        if dr and dr[-1] == "--dry-run":
+            return None
     if sub in ALWAYS_WRITES:
         return sub
     if sub == "checkout":
@@ -700,6 +794,14 @@ def git_writes(sub, rest):
         return "sparse-checkout " + first
     if sub == "apply" and any(o in ("--index", "--cached", "-3", "--3way") for o in opts):
         return "apply --index"
+    # session 8: object-store and rerere writes
+    if sub == "hash-object" and any(o == "-w" or (o.startswith("-") and not o.startswith("--") and "w" in o[1:])
+                                    for o in opts):
+        return "hash-object -w"
+    if sub == "rerere" and first in ("clear", "forget", "gc"):
+        return "rerere " + first
+    if sub == "bundle" and first == "unbundle":
+        return "bundle unbundle"
     return None
 
 
@@ -800,6 +902,14 @@ class State:
         # one the walk can name. Read by resolve_vars (cd and redirect targets).
         self.vars = dict(vars_ or {})
         self.git_config_env = False     # session 7: an `export GIT_CONFIG_*=…` in this command
+        # session 8: the environment a git command inherits from this command
+        # (`export`/`declare -x`, and a prefix on a shell/wrapper/eval that runs
+        # it), namerefs (`declare -n R=D`), shell aliases (`alias c='…'`), and
+        # whether the command's stdin names `.git` (a pipe source, a herestring)
+        self.exported = {}
+        self.namerefs = {}
+        self.sh_aliases = {}
+        self.stdin_git = False
 
     def child(self, cwd=None, unknown=False):
         """A subshell's state; `unknown` (C1 stage 4, G3): its cwd is not one
@@ -807,6 +917,15 @@ class State:
         c = State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases,
                   self.vars, None if unknown else self.oldpwd)
         c.git_config_env = self.git_config_env
+        c.exported, c.namerefs, c.sh_aliases = dict(self.exported), dict(self.namerefs), dict(self.sh_aliases)
+        c.stdin_git = self.stdin_git
+        return c
+
+    def inherit(self, env):
+        """A child state for a body this command runs (bash -c, eval, a
+        wrapper's command): the prefix assignments reach it as environment."""
+        c = self.child()
+        c.exported.update({k: v for k, v in env.items() if not k.startswith("__")})
         return c
 
     def save(self):
@@ -816,35 +935,111 @@ class State:
         self.cwd, self.oldpwd, self.dirs, self.vars = saved[0], saved[1], list(saved[2]), dict(saved[3])
 
 
-VAR_REF = re.compile(r"\$\{(!?)([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]+)\])?(?:(:?[-=])([^}]*))?\}"
-                     r"|\$([A-Za-z_][A-Za-z0-9_]*)")
+VAR_REF = re.compile(r"\$\{(!?)([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#])(?:\[([^\]]*)\])?"
+                     r"((?::?[-=+?])[^}]*|#{1,2}[^}]*|%{1,2}[^}]*|/{1,2}[^}]*|:[^}]*|\^{1,2}|,{1,2})?\}"
+                     r"|\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#])")
 UNKNOWN_VAR = "$__unknown"
+STDIN_MARK = "__XARGS_STDIN__"      # session 8: an argument xargs fills from stdin
+
+
+def _param_op(v, op):
+    """bash's parameter operations on a known value (session 8): # ## % %%
+    / // :off[:len] ^^ ,, ^ ,. None when the walk cannot evaluate it."""
+    try:
+        if op.startswith("##") or op.startswith("#"):
+            pat, longest = (op[2:], True) if op.startswith("##") else (op[1:], False)
+            rng = range(len(v), -1, -1) if longest else range(0, len(v) + 1)
+            for k in rng:
+                if fnmatch.fnmatchcase(v[:k], pat):
+                    return v[k:]
+            return v
+        if op.startswith("%%") or op.startswith("%"):
+            pat, longest = (op[2:], True) if op.startswith("%%") else (op[1:], False)
+            rng = range(0, len(v) + 1) if longest else range(len(v), -1, -1)
+            for k in rng:
+                if fnmatch.fnmatchcase(v[k:], pat):
+                    return v[:k]
+            return v
+        if op.startswith("/"):
+            allm = op.startswith("//")
+            body = op[2:] if allm else op[1:]
+            pat, _, rep_ = body.partition("/")
+            tr = fnmatch.translate(pat)
+            rx = re.compile(tr[:-2] if tr.endswith("\\Z") else tr)
+            return rx.sub(lambda m: rep_, v) if allm else rx.sub(lambda m: rep_, v, count=1)
+        if op in ("^^", ",,", "^", ","):
+            return {"^^": v.upper(), ",,": v.lower(), "^": v[:1].upper() + v[1:], ",": v[:1].lower() + v[1:]}[op]
+        if op.startswith(":") and op[1:2] not in ("-", "=", "+", "?"):
+            off, _, ln = op[1:].partition(":")
+            off = int(off.strip() or 0)
+            out = v[off:] if off >= 0 else v[off:]
+            return out[:int(ln)] if ln.strip() else out
+    except (ValueError, re.error):
+        return None
+    return None
 
 
 def resolve_vars(text, st):
     """THE variable resolution of the walk (C1 stage 4, session 6; one path
     since session 7 — cd targets, redirect targets, rm targets and every
     GIT_DIR_WRITERS argument go through it): `text` with what the walk can
-    name substituted — PWD and OLDPWD from its state; a name this command set
-    (`D=…`, `export/declare/local/readonly D=…`, `D+=…`, `read D <<< …`,
-    `printf -v D …`, `a=(…)` as `${a[N]}`, one level of `${!ref}`) from its
-    value; `${X:-d}` / `${X-d}`. A name the walk tracks but cannot name
-    becomes `$__unknown` (never the hook's own environment); any other `$NAME`
-    is left for expand()."""
-    def val(name):
+    name substituted. PWD/OLDPWD from its state; a name this command set
+    (`D=…`, `export/declare/local/readonly D=…`, `D+=…`, `read`, `printf -v`,
+    `a=(…)`/`a[N]=` as `${a[N]}`/`${a[@]}`/`${a[-1]}`, `${!ref}`, a nameref,
+    the positionals `set --` / `bash -c '…' $0 $1` give). Session 8: `~+`/`~-`
+    at the start; the default operators on a name the walk does not track
+    (`${X:-d}` / `${X-d}` / `${X:=d}`: the hook's own value of X when set,
+    else the default; `${X:+a}`); the parameter operations on a known value
+    (_param_op). A tracked name the walk cannot name becomes `$__unknown`
+    (never the hook's environment); any other `$NAME` is left for expand()."""
+    if text.startswith("~+") and (len(text) == 2 or text[2] == "/"):
+        text = (st.cwd if st.cwd is not None else UNKNOWN_VAR) + text[2:]
+    elif text.startswith("~-") and (len(text) == 2 or text[2] == "/"):
+        text = (st.oldpwd if st.oldpwd is not None else UNKNOWN_VAR) + text[2:]
+
+    def val(name, idx=None):
+        name = st.namerefs.get(name, name)
+        if idx is not None:
+            if idx in ("@", "*"):
+                elems = sorted(((int(k[len(name) + 1:-1]), v) for k, v in st.vars.items()
+                                if k.startswith(name + "[") and k[len(name) + 1:-1].isdigit()))
+                if not elems:
+                    return (st.vars[name], True) if name in st.vars else (None, False)
+                if any(v is None for _, v in elems):
+                    return None, True
+                return " ".join(v for _, v in elems), True
+            if idx.lstrip("-").isdigit():
+                n = int(idx)
+                if n < 0:
+                    keys = [int(k[len(name) + 1:-1]) for k in st.vars
+                            if k.startswith(name + "[") and k[len(name) + 1:-1].isdigit()]
+                    if not keys:
+                        return (None, name in st.vars)
+                    n = max(keys) + 1 + n
+                key = "%s[%d]" % (name, n)
+                if key in st.vars:
+                    return st.vars[key], True
+                if n == 0 and name in st.vars:
+                    return st.vars[name], True
+                return None, name in st.vars or any(k.startswith(name + "[") for k in st.vars)
+            return None, True
         if name == "PWD":
             return st.cwd, True
         if name == "OLDPWD":
             return st.oldpwd, True
         if name in st.vars:
             return st.vars[name], True
+        if name in ("@", "*") and "1" in st.vars:
+            ks = sorted(int(k) for k in st.vars if k.isdigit() and k != "0")
+            vs = [st.vars[str(k)] for k in ks]
+            return (None, True) if any(v is None for v in vs) else (" ".join(vs), True)
         return None, False
 
     def sub(m):
-        if m.group(6):
-            name, excl, idx, op, dflt = m.group(6), "", None, None, None
+        if m.group(5) is not None:
+            excl, name, idx, op = "", m.group(5), None, None
         else:
-            excl, name, idx, op, dflt = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            excl, name, idx, op = m.group(1), m.group(2), m.group(3), m.group(4)
         if excl:
             ref, known = val(name)
             if not known:
@@ -852,15 +1047,39 @@ def resolve_vars(text, st):
             if ref is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ref):
                 return UNKNOWN_VAR
             name = ref
-        key = "%s[%s]" % (name, idx) if idx not in (None, "0") or (idx == "0" and name + "[0]" in st.vars) \
-            else name
-        v, known = val(key)
+        v, known = val(name, idx)
         if not known:
-            return UNKNOWN_VAR if excl or idx is not None else m.group(0)
-        if v is None or (v == "" and op == ":-"):
-            if op in (":-", "-") and v is None and dflt is not None and "$" not in dflt:
-                return dflt
-            return UNKNOWN_VAR if v is None else v
+            if idx is not None:
+                return m.group(0)
+            env = _G["env"]
+            if op and op[:2] in (":-", ":=") and name in env and env[name] != "":
+                return env[name]
+            if op and op[:1] in ("-", "=") and name in env:
+                return env[name]
+            if op and op[:2] in (":-", ":=") or op and op[:1] in ("-", "="):
+                d = op[2:] if op[:1] == ":" else op[1:]
+                return d if "$" not in d and "`" not in d else m.group(0)
+            if op and op[:2] == ":+" or op and op[:1] == "+":
+                if name in env and (env[name] != "" or op[:1] == "+"):
+                    d = op[2:] if op[:1] == ":" else op[1:]
+                    return d if "$" not in d else m.group(0)
+                return "" if name not in env else m.group(0)
+            return m.group(0)
+        if v is None:
+            return UNKNOWN_VAR
+        if op:
+            if op[:2] in (":-", ":=") or op[:1] in ("-", "="):
+                d = op[2:] if op[:1] == ":" else op[1:]
+                return d if (v == "" and op[:1] == ":" and "$" not in d) else v
+            if op[:2] == ":+" or op[:1] == "+":
+                d = op[2:] if op[:1] == ":" else op[1:]
+                if "$" in d:
+                    return UNKNOWN_VAR
+                return d if (v != "" or op[:1] == "+") else ""
+            if op[:2] == ":?" or op[:1] == "?":
+                return v
+            r = _param_op(v, op)
+            return r if r is not None else UNKNOWN_VAR
         return v
     return VAR_REF.sub(sub, text)
 
@@ -878,13 +1097,71 @@ def cd_target(tgt, st):
         t = st.oldpwd + t[2:]
     elif "$" in t:
         t = resolve_vars(t, st)
-    elif not getattr(tgt, "lit", True):
-        return None
+    elif not getattr(tgt, "lit", True) and not getattr(tgt, "brace", False):
+        return None     # session 8 (rule 5): a brace that expanded to ONE word is that literal
     return expand(t, st.cwd)
 
 
 def _nonlit(words):
     return [w for w in words if not getattr(w, "lit", True)]
+
+
+# Session 8 (rule 6): git configuration that RUNS a command, routes git to
+# another repository or config, or redefines a command; and the environment
+# variables git executes or reads its configuration through.
+EXEC_CONFIG_RE = re.compile(
+    r"^(alias\.|include\.|includeif\.|core\.(pager|editor|sshcommand|fsmonitor|hookspath|askpass|gitproxy|"
+    r"worktree|bare)$|diff\.external$|diff\..*\.(command|textconv)$|difftool\.|mergetool\.|merge\..*\.driver$|"
+    r"filter\.|credential\.|sequence\.editor$|gpg\.|uploadpack\.|receive\.|http\.|url\.|pager\.|"
+    r"interactive\.difffilter$|remote\.|protocol\.|safe\.|submodule\.)", re.I)
+PROGRAM_CONFIG_RE = re.compile(r"^(core\.(pager|editor|sshcommand|askpass|fsmonitor)|pager\..*|sequence\.editor|"
+                               r"interactive\.difffilter)$", re.I)
+SAFE_PROGRAMS = {"cat", "true", "false", ":", "less", "more", "ssh", ""}
+GIT_PATH_ENV = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG", "GIT_CONFIG_SYSTEM", "HOME", "XDG_CONFIG_HOME", "GIT_DIR",
+                "GIT_WORK_TREE", "GIT_EXEC_PATH", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "PATH")
+GIT_EXEC_ENV = ("GIT_PAGER", "PAGER", "GIT_EDITOR", "EDITOR", "VISUAL", "GIT_SSH", "GIT_SSH_COMMAND",
+                "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SEQUENCE_EDITOR", "GIT_PROXY_COMMAND")
+
+
+def _safe_program(value):
+    """A value git would run that is a bare safe program (cat, less, true,
+    `ssh -o …`, empty) — session 8, rule 6 (d)."""
+    v = str(value).strip()
+    if "$" in v or "`" in v or ";" in v or "|" in v or "&" in v or ">" in v or "<" in v or v.startswith("!"):
+        return False
+    try:
+        ws = shlex.split(v)
+    except ValueError:
+        return False
+    return not ws or os.path.basename(ws[0]) in SAFE_PROGRAMS
+
+
+def config_key_refused(key, value=None):
+    """Is `-c KEY=VALUE` (or a `git config` write of KEY) one that runs a
+    command or reroutes git? A program-valued key with a bare safe program
+    (`core.pager=cat`, fsmonitor true/false) is not."""
+    k = str(key).strip()
+    if not EXEC_CONFIG_RE.match(k):
+        return False
+    if value is not None and PROGRAM_CONFIG_RE.match(k):
+        if k.lower() == "core.fsmonitor" and str(value).strip().lower() in ("true", "false", ""):
+            return False
+        return not _safe_program(value)
+    return True
+
+
+def git_env_refusal(genv):
+    """Rule 6 (a), (b), (d) over the environment a git command runs with."""
+    for k, v in genv.items():
+        if k in GIT_CONFIG_ENV or k.startswith(GIT_CONFIG_ENV_PREFIXES):
+            return ("git configuration injected on the command line (GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT / "
+                    "GIT_CONFIG_KEY_*); the guard cannot judge the alias")
+        if k in GIT_PATH_ENV:
+            return "git's configuration or lookup path is overridden on the command line (%s)" % k
+        if k in GIT_EXEC_ENV and not _safe_program(v if v is not None else "$x"):
+            return "%s names a program git runs; only a bare safe program (cat, less, true) is accepted" % k
+    return None
 
 
 def _brace_why(w, what):
@@ -893,6 +1170,54 @@ def _brace_why(w, what):
         return ("%s holds a brace expansion ({a,b} or {a..b}) the shell expands at run time; "
                 "the guard cannot judge what runs" % what)
     return None
+
+
+def _config_write_refusal(rest):
+    """`git config` that writes (a KEY VALUE pair, --unset*, --add,
+    --replace-all, --remove-section/--rename-section, --edit) a key that runs a
+    command or reroutes git — session 8, rule 6 (c). Reads stay allowed."""
+    opts = [a for a in rest if a.startswith("-")]
+    if any(o in ("--edit", "-e") for o in opts):
+        return "git config --edit opens the configuration in an editor; the guard cannot judge what it writes"
+    pos, skip = [], False
+    for a in rest:
+        if skip:
+            skip = False; continue
+        if a in ("-f", "--file", "--blob", "--type", "--default", "--comment"):
+            skip = True; continue
+        if a.startswith("-"):
+            continue
+        pos.append(str(a))
+    if any(o.startswith(("--get", "--list", "-l")) or o in ("--show-origin", "--show-scope", "--name-only")
+           for o in opts) and not any(o.startswith(("--unset", "--add", "--replace")) for o in opts):
+        return None
+    if len(pos) >= 2 and pos[0].lower().startswith("alias.") and \
+            not any(o in ("--global", "--system", "-f", "--file", "--worktree") or o.startswith("--file=") for o in opts):
+        return None     # this repository's alias: tracked (State.aliases) and judged where it is used
+    sect = any(o in ("--remove-section", "--rename-section") for o in opts)
+    unset = any(o.startswith("--unset") for o in opts)
+    if sect and pos and (EXEC_CONFIG_RE.match(pos[0] + ".") or EXEC_CONFIG_RE.match(pos[0] + ".x.command")):
+        return "git config %s section %s runs commands or reroutes git" % ("removes" if "--remove-section" in opts
+                                                                          else "renames", pos[0])
+    if unset and pos and config_key_refused(pos[0]):
+        return "git config unsets %s, a key that runs commands or reroutes git" % pos[0]
+    if len(pos) >= 2 and config_key_refused(pos[0], pos[1]):
+        return "git config sets %s, a key that runs commands or reroutes git" % pos[0]
+    return None
+
+
+def _git_output_paths(sub, rest):
+    """The file a git command writes outside the repository's own machinery
+    (session 8, rule 4): archive -o, bundle create FILE, format-patch -o."""
+    rest = [str(a) for a in rest]
+    if sub == "archive":
+        return _outputs(rest, ("-o", "--output")) + [a.split("=", 1)[1] for a in rest if a.startswith("--output=")]
+    if sub == "bundle" and rest[:1] == ["create"] and len(rest) > 1:
+        return rest[1:2]
+    if sub == "format-patch":
+        return _outputs(rest, ("-o", "--output-directory")) + \
+            [a.split("=", 1)[1] for a in rest if a.startswith("--output-directory=")]
+    return []
 
 
 def check_git(words, st, env, depth):
@@ -908,8 +1233,17 @@ def check_git(words, st, env, depth):
         cdir = None
     while i < len(args):
         a = args[i]
+        if _G["loop"] and a.startswith("-c") and len(a) > 2 and not a.startswith("--"):
+            a, args = W("-c"), list(args[:i]) + [W("-c"), W(a[2:], getattr(a, "lit", True))] + list(args[i + 1:])
+        if _G["loop"] and (a in ("--config-env", "--exec-path") or a.startswith(("--config-env=", "--exec-path="))):
+            raise Unjudged("git's configuration or lookup path is overridden on the command line (%s)"
+                           % a.split("=", 1)[0])
         if a in GIT_OPT_WITH_ARG and i + 1 < len(args):
             v = args[i + 1]
+            if a == "-c" and _G["loop"]:      # session 8 (rule 6 c); an alias is expanded and judged below
+                k_, _eq, v_ = str(v).partition("=")
+                if not k_.lower().startswith("alias.") and config_key_refused(k_, v_ if _eq else ""):
+                    raise Unjudged("git -c %s runs a command or reroutes git; the guard cannot judge it" % k_)
             if a == "-C":
                 cdir = expand(v, cdir) if getattr(v, "lit", True) else None
             elif a == "-c":
@@ -935,16 +1269,35 @@ def check_git(words, st, env, depth):
     sub, rest = args[i], args[i + 1:]
     if _G["loop"]:      # session 7: a placeholder or injected configuration in the subcommand's place
         repl = env.get("__XARGS_REPL__")
-        if repl and repl in sub:
-            raise Unjudged("the git subcommand is not a literal (an xargs placeholder %s fills it); the guard "
-                           "cannot judge what runs" % repl)
+        if STDIN_MARK in sub or (repl and repl in sub):
+            raise Unjudged("xargs gives git its subcommand (the git subcommand is not a literal); the guard "
+                           "cannot judge what runs")
         if st.git_config_env or any(k in GIT_CONFIG_ENV or k.startswith(GIT_CONFIG_ENV_PREFIXES) for k in env):
             raise Unjudged("git configuration injected on the command line (GIT_CONFIG_PARAMETERS / "
                            "GIT_CONFIG_COUNT / GIT_CONFIG_KEY_*); the guard cannot judge the alias")
+        genv = dict(st.exported)
+        genv.update({k: v for k, v in env.items() if not k.startswith("__")})
+        if sub in ALWAYS_WRITES or sub in KNOWN_SUBS:      # the write rule judges GIT_DIR for a builtin
+            genv.pop("GIT_DIR", None)
+            genv.pop("GIT_WORK_TREE", None)
+        why = git_env_refusal(genv)
+        if why:
+            raise Unjudged(why)
+        if sub == "config":         # session 8: a config write that runs commands or reroutes git
+            why = _config_write_refusal(rest)
+            if why:
+                raise Unjudged(why)
+        out_ = _git_output_paths(sub, rest)
+        for o in out_:
+            if writes_git_dir(o, st):
+                raise Deny("loop", "git %s … %s" % (sub, o))
     if _G["loop"] and not getattr(sub, "lit", True):
         raise Unjudged(_brace_why(sub, "the git subcommand")
                        or "the git subcommand is not a literal; the guard cannot judge what runs")
-    if depth < 4:
+    if _G["loop"] and depth >= 4 and sub not in ALWAYS_WRITES and sub not in KNOWN_SUBS and \
+            (any(c.startswith("alias." + sub + "=") for c in configs) or sub in st.aliases):
+        raise Unjudged("a chain of git aliases deeper than the guard follows")
+    if depth < 4 and not (sub in ALWAYS_WRITES or sub in KNOWN_SUBS):     # session 8: a builtin is never aliased
         alias = None
         for c in configs:
             if c.startswith("alias." + sub + "="):
@@ -993,6 +1346,7 @@ def check_git(words, st, env, depth):
     what = "git " + what
     proj = project()
     if gdir:
+        gdir = resolve_vars(str(gdir), st)      # session 8: the walk's PWD, not the hook process's
         target = expand(gdir, cdir if cdir is not None else "/")
         tc = common_dir(target) if target else None
         if target and os.path.isdir(target) and tc is None:
@@ -1147,19 +1501,30 @@ def check_words(words, herestrings, st, depth):
         return
     if env.get("__NOCWD__"):
         st = st.child(unknown=True)
-    if (os.path.basename(words[0]) in SHELLS and not any(
+    envx = {k: v for k, v in env.items() if not k.startswith("__")}
+    if os.path.basename(words[0]) in SHELLS and _syntax_check_only(words):
+        return      # session 8: `bash -n` / `sh -n` parses and runs nothing
+    if (os.path.basename(words[0]) in STDIN_SHELLS and not any(
             w == "-c" or (w.startswith("-") and not w.startswith("--") and "c" in w[1:]) for w in words[1:])) \
-            or (words[0] in (".", "source") and words[1:2] in (["/dev/stdin"], ["-"], [])):
+            or (words[0] in (".", "source") and words[1:2] in (["/dev/stdin"], ["-"], [], ["/dev/fd/0"])):
         for h in herestrings:
-            check_text(h, st.child(), depth + 1)
+            check_text(h, st.inherit(envx), depth + 1)
     w0 = words[0]
     b = os.path.basename(w0)
+    if _G["loop"] and STDIN_MARK in w0:     # session 8 (rule 2)
+        raise Unjudged("the command comes from stdin (xargs fills the command word); the guard cannot judge it")
+    if b in st.sh_aliases and depth < MAX_DEPTH:    # session 8: a shell alias this command defined
+        check_text(st.sh_aliases[b] + " " + " ".join(shlex.quote(str(w)) for w in words[1:]),
+                   st.inherit(envx), depth + 1)
+        return
     if b == "shred":
         raise Deny("destructive", "shred")
     if b == "rm":
         hit = rm_destroys_repo(words, st)
         if hit:
             raise Deny("destructive", hit)
+        if _G["loop"] and _recursive_rm(words) and any(_stdin_target(w, st) for w in words[1:]):
+            raise Unjudged("the targets of a recursive rm come from stdin (xargs); the guard cannot judge them")
         # NEW (C1 stage 4, G1): a recursive rm's brace-expanded target is
         # judged above as bash expands it; under the loop it is also refused.
         if _G["loop"] and any(getattr(w, "brace", False) for w in words[1:]) and \
@@ -1176,7 +1541,11 @@ def check_words(words, herestrings, st, depth):
         elif tgt is None:
             st.cwd = os.path.expanduser("~") if b == "cd" else None
         else:   # C1 stage 4 (G5, session 6): ~-, $OLDPWD…, assigned names (cd_target)
-            st.cwd = cd_target(tgt, st)
+            targets = [w for w in words[1:] if not w.startswith("-") and not w.startswith("+")]
+            if len(targets) > 1 and b == "cd":
+                pass        # session 8: bash refuses `cd a b` (too many arguments): the cwd stays
+            else:
+                st.cwd = cd_target(tgt, st)
         if b == "pushd":
             st.dirs.append(prev)
         st.oldpwd = prev
@@ -1204,8 +1573,20 @@ def check_words(words, herestrings, st, depth):
         raise Unjudged("command word is not a literal; the guard cannot judge what runs")
     if _G["loop"] and b in GIT_DIR_WRITERS:
         for t in GIT_DIR_WRITERS[b](words[1:]):
-            if writes_git_dir(t, st):
+            for t1 in _split_expanded(t, st):
+                if STDIN_MARK in t1:
+                    if _stdin_target(t1, st) and (st.stdin_git or b in ("rm", "rmdir") and _recursive_rm(words)):
+                        raise Unjudged("%s's targets come from stdin, which names .git; the guard cannot judge "
+                                       "them" % b)
+                    if _stdin_target(t1, st):
+                        continue        # a bare stdin target, stdin not naming .git: not judged
+                    # a literal path around the stdin part (`.git/{}`) is judged as written
+                if writes_git_dir(t1, st):
+                    raise Deny("loop", "%s … %s" % (b, t))
+        for t in words[1:]:     # session 8: a brace alternative that names .git, in any position
+            if getattr(t, "brace", False) and writes_git_dir(t, st):
                 raise Deny("loop", "%s … %s" % (b, t))
+
     if b.startswith("git-") and len(b) > 4:
         check_git([W("git"), W(b[4:])] + list(words[1:]), st, env, depth)
         return
@@ -1217,12 +1598,24 @@ def check_words(words, herestrings, st, depth):
                 j += 2; continue
             if not flag.startswith("--") and "c" in flag[1:]:
                 if j + 1 < len(words):
-                    check_text(words[j + 1], st.child(), depth + 1)
+                    if _G["loop"] and STDIN_MARK in words[j + 1] and \
+                            str(words[j + 1]).strip() .startswith(STDIN_MARK):
+                        raise Unjudged("the shell's script comes from stdin (xargs); the guard cannot judge it")
+                    child = st.inherit(envx)
+                    for k in [k for k in child.vars if k.isdigit()]:
+                        del child.vars[k]
+                    for n, a in enumerate(words[j + 2:]):     # session 8: `bash -c '…' $0 $1 …`
+                        t = resolve_vars(str(a), st)
+                        child.vars[str(n)] = None if ("$" in t and STDIN_MARK not in t) else t
+                    check_text(words[j + 1], child, depth + 1)
                 return
             j += 1
         return
     if b == "eval":
-        check_text(" ".join(words[1:]), st, depth + 1)
+        if envx:
+            check_text(" ".join(words[1:]), st.inherit(envx), depth + 1)
+        else:
+            check_text(" ".join(words[1:]), st, depth + 1)
         return
     if b == "find":
         j = 1
@@ -1259,6 +1652,43 @@ def check_words(words, herestrings, st, depth):
                     return filters(a[1:-1])
                 return any(w not in NOFILTER and w not in ("(", ")", "__LP__", "__RP__") for w in a)
             return all(alt_filters(a) for a in alts)
+        # session 8 (rule 2): a root, or a -name/-path pattern, that names this repository's
+        # .git makes -delete and -exec judged against it, whatever the other predicates
+        cand = None
+        for w in targets or ["."]:
+            t = resolve_vars(str(w), st)
+            if STDIN_MARK in t:
+                if _G["loop"] and _stdin_target(t, st) and \
+                        ("-delete" in words or any(x in words for x in ("-exec", "-execdir"))):
+                    raise Unjudged("find's starting point comes from stdin (xargs); the guard cannot judge it")
+                continue
+            if names_git(t):
+                cand = t
+                break
+        if cand is None:
+            for k2 in range(j, len(words) - 1):
+                if words[k2] in ("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex",
+                                 "-iregex") and names_git(words[k2 + 1]) and \
+                        not (k2 > 0 and words[k2 - 1] in ("!", "-not")):
+                    root = resolve_vars(str((targets or ["."])[0]), st).rstrip("/") or "."
+                    cand = root + "/.git"
+                    break
+        if cand is not None:
+            if "-delete" in words:
+                hit = rm_destroys_repo(["rm", "-r", cand], st)
+                if hit:
+                    raise Deny("destructive", "find " + " ".join(str(t) for t in targets or ["."]) + " -delete"
+                               + hit[hit.index(" (", 5):])
+                if _G["loop"] and writes_git_dir(cand, st):
+                    raise Deny("loop", "find … -delete (%s)" % cand)
+            for k2, w in enumerate(words):
+                if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                    tail = [W(str(x).replace("{}", cand), getattr(x, "lit", True)) if "{}" in str(x) else x
+                            for x in words[k2 + 1:]]
+                    while tail and tail[-1] in (";", "+", "\\;"):
+                        tail = tail[:-1]
+                    check_words(tail, [], st.inherit(envx), depth + 1)
+                    break
         kk = j
         while kk < len(words) and words[kk] != "-delete":
             kk += 1
@@ -1270,9 +1700,104 @@ def check_words(words, herestrings, st, depth):
                     raise Deny("destructive", "find " + w + " -delete" + hit[hit.index(" (", 5):])
         for j, w in enumerate(words):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
-                check_words(words[j + 1:], [], st.child(), depth + 1)
+                check_words(words[j + 1:], [], st.inherit(envx), depth + 1)
                 return
         return
+    if _G["loop"] and b not in SAFE_HEADS and depth < MAX_DEPTH:
+        _structural(b, words, st, depth)
+
+
+STDIN_SHELLS = SHELLS | {"at", "batch", "newgrp"}     # session 8: they read a script from stdin
+
+# Session 8 (rule 1): programs whose arguments are DATA — they may name git or
+# rm in their argv, they never run it as a command. Any other head that is not
+# a known wrapper is judged structurally (_structural).
+SAFE_HEADS = {
+    "echo", "printf", "cat", "grep", "rg", "egrep", "fgrep", "awk", "gawk", "mawk", "sed", "sort", "uniq", "head",
+    "tail", "wc", "cut", "tr", "tee", "less", "more", "diff", "cmp", "file", "stat", "ls", "test", "[", "[[",
+    "true", "false", ":", "type", "which", "whereis", "man", "help", "python", "python3", "node", "npm", "npx",
+    "pnpm", "yarn", "cargo", "go", "make", "pytest", "ruff", "mypy", "black", "jq", "yq", "gh", "pip", "pip3",
+    "uv", "poetry", "tsc", "eslint", "prettier", "deno", "bun", "java", "javac", "mvn", "gradle", "rustc", "gcc",
+    "g++", "cc", "clang", "ld", "mkdir", "touch", "basename", "dirname", "realpath", "readlink", "date", "sleep",
+    "seq", "env", "export", "unset", "local", "declare", "set", "shift", "return", "exit", "read", "cd", "pwd",
+    "pushd", "popd", "printenv", "id", "whoami", "hostname", "uname", "du", "df", "tree", "column", "nl",
+    "xxd", "od", "hexdump", "base64", "sha256sum", "md5sum", "sha1sum", "shellcheck", "shfmt", "bats", "jest",
+    "vitest", "playwright", "tox", "nox", "pre-commit", "ruby", "perl", "php", "lua", "Rscript", "julia",
+    "wait", "kill", "pgrep", "ps", "top", "free", "lsof", "nproc", "getconf", "locale", "iconv", "fold", "fmt",
+    "paste", "join", "comm", "expand", "unexpand", "rev", "tac", "shuf", "yes", "dd", "cp", "mv", "ln", "rm",
+    "rmdir", "chmod", "chown", "chgrp", "install", "rsync", "truncate", "unlink", "gzip", "gunzip", "xz", "unxz",
+    "bzip2", "bunzip2", "zstd", "unzstd", "patch", "tar", "gtar", "bsdtar", "unzip", "zip", "cpio", "7z", "7za",
+    "7zr", "curl", "wget", "split", "csplit", "ar", "chattr", "setfacl", "setcap", "alias", "source", ".", "let",
+    "trap", "eval", "exec", "command", "builtin", "xargs", "find", "git",
+} | SHELLS
+
+
+def _syntax_check_only(words):
+    """`bash -n …` / `sh -n` (no -c): the shell parses and runs nothing."""
+    for w in words[1:]:
+        if not w.startswith("-") or w.startswith("--"):
+            break
+        if "c" in w[1:]:
+            return False
+        if "n" in w[1:]:
+            return True
+    return False
+
+
+def _stdin_target(t, st):
+    """Session 8 (rule 2): a target xargs fills from stdin with no literal
+    path of its own (`{}`, `./{}`, an appended item) — or any stdin-filled
+    target when the stdin names .git."""
+    t = str(t)
+    if STDIN_MARK not in t:
+        return False
+    if st.stdin_git:
+        return True
+    head = t.split(STDIN_MARK, 1)[0]
+    return head in ("", "./")
+
+
+def _recursive_rm(words):
+    return any((w.startswith("-") and not w.startswith("--") and "r" in w[1:].lower()) or w == "--recursive"
+               for w in words[1:])
+
+
+def _split_expanded(t, st):
+    """A target after resolution, split as bash splits an unquoted expansion
+    (`"${a[@]}"` / `$@` give one word per element too) — session 8."""
+    if "$" not in str(t):
+        return [t]
+    r = resolve_vars(str(t), st)
+    return r.split() or [r]
+
+
+def _structural(b, words, st, depth):
+    """Session 8 (rule 1): an unrecognised program (not a known wrapper, not a
+    data program) whose argv carries a reserved command — `git <write>`, a
+    recursive `rm` of this repository or its .git, a .git writer aimed at .git,
+    or a string argument that IS such a command line — runs it: refused, the
+    real command named."""
+    def judged(ws, text=None):
+        try:
+            if text is not None:
+                check_text(text, st.child(), depth + 1)
+            else:
+                check_words(ws, [], st.child(), depth + 1)
+        except Deny as d:
+            return d
+        except Exception:       # noqa: BLE001 — what the guard cannot judge here is data
+            return None
+        return None
+    for k in range(1, len(words)):
+        bk = os.path.basename(str(words[k]))
+        hit = None
+        if bk in ("git", "rm") or bk in GIT_DIR_WRITERS or bk in SHELLS:
+            hit = judged(list(words[k:]))
+        elif " " in str(words[k]) and getattr(words[k], "lit", True):
+            hit = judged(None, str(words[k]))
+        if hit is not None:
+            raise Unjudged("an unrecognised program (%s) runs a reserved command (%s); the guard cannot judge "
+                           "the wrapper" % (b, hit.what))
 
 
 def _check_trap(words, st, depth):
@@ -1443,6 +1968,72 @@ def _tar_files(args):
     return []
 
 
+def _tar_mode(args):
+    toks = [str(t) for t in args]
+    if toks and not toks[0].startswith("-"):
+        for ch in toks[0]:
+            if ch in "xcruAtd":
+                return "x" if ch == "x" else ("t" if ch in "td" else "c")
+    for t in toks:
+        if t in ("--extract", "--get"):
+            return "x"
+        if t.startswith("-") and not t.startswith("--"):
+            for ch in t[1:]:
+                if ch in TAR_OPT_ARG:
+                    break
+                if ch in "xcruAtd":
+                    return "x" if ch == "x" else ("t" if ch in "td" else "c")
+    return None
+
+
+def _cpio_extract(args):
+    return any(str(t) == "--extract" or (str(t).startswith("-") and not str(t).startswith("--") and "i" in str(t)[1:])
+               for t in args)
+
+
+def _curl_files(args):
+    """curl -o/--output FILE; -O/--remote-name writes into the cwd (or --output-dir)."""
+    toks = [str(t) for t in args]
+    outs = _outputs(toks, ("-o", "--output")) + [t.split("=", 1)[1] for t in toks if t.startswith("--output=")]
+    outs += [t[2:] for t in toks if t.startswith("-o") and len(t) > 2 and not t.startswith("--")]
+    if any(t in ("-O", "--remote-name", "--remote-name-all") or
+           (t.startswith("-") and not t.startswith("--") and "O" in t[1:]) for t in toks):
+        outs += _outputs(toks, ("--output-dir",)) or ["."]
+    return outs
+
+
+def _wget_files(args):
+    """wget -O/--output-document FILE, -P/--directory-prefix DIR, else the cwd."""
+    toks = [str(t) for t in args]
+    outs = _outputs(toks, ("-O", "--output-document", "-P", "--directory-prefix"))
+    outs += [t.split("=", 1)[1] for t in toks if t.startswith(("--output-document=", "--directory-prefix="))]
+    outs += [t[2:] for t in toks if t.startswith(("-O", "-P")) and len(t) > 2]
+    if not outs and any(not t.startswith("-") for t in toks):
+        outs = ["."]
+    return [o for o in outs if o != "-"]
+
+
+def _perl_files(args):
+    """perl -i (in place): its file operands (after -e scripts or the script file)."""
+    toks = [str(t) for t in args]
+    inplace = any(t.startswith("-") and not t.startswith("--") and "i" in t[1:].split("e")[0] for t in toks)
+    if not inplace:
+        return []
+    pos, scripted, j = [], False, 0
+    while j < len(toks):
+        t = toks[j]
+        if t.startswith("-") and not t.startswith("--"):
+            if t[-1:] in ("e", "E") and j + 1 < len(toks):
+                scripted = True
+                j += 2
+                continue
+            j += 1
+            continue
+        pos.append(t)
+        j += 1
+    return pos if scripted else pos[1:]
+
+
 def _cpio_files(args):
     """cpio -i (extract) -D DIR / --directory=DIR (session 7); a `D` inside a
     short cluster takes the next word."""
@@ -1533,6 +2124,33 @@ GIT_DIR_WRITERS.update({    # C1 stage 4, session 7: archive extractors and arch
     "zip": lambda a: _file_args(a, ("-b", "-n", "-t", "-tt", "-x", "-i", "-O", "--out"))[:1] + _outputs(a, ("-O", "--out")),
 })
 
+GIT_DIR_WRITERS.update({    # C1 stage 4, session 8 (rule 4): output-position writers
+    "sort": lambda a: _outputs(a, ("-o", "--output")) + [x.split("=", 1)[1] for x in a if str(x).startswith("--output=")]
+    + [x[2:] for x in a if str(x).startswith("-o") and len(x) > 2],
+    "shuf": lambda a: _outputs(a, ("-o", "--output")) + [x.split("=", 1)[1] for x in a if str(x).startswith("--output=")],
+    "uniq": lambda a: _file_args(a, ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"))[1:2],
+    "split": lambda a: _file_args(a, ("-l", "-b", "-C", "-n", "-a", "-t", "--additional-suffix", "--filter",
+                                      "--lines", "--bytes", "--line-bytes", "--number", "--suffix-length"))[1:2],
+    "csplit": lambda a: _outputs(a, ("-f", "--prefix")),
+    "curl": lambda a: _curl_files(a),
+    "wget": lambda a: _wget_files(a),
+    "ar": lambda a: _file_args(a)[1:2],
+    "chattr": lambda a: [x for x in _file_args(a) if not str(x).startswith(("+", "="))],
+    "setfacl": lambda a: _file_args(a, ("-m", "-x", "-M", "-X", "--modify", "--remove", "--set", "--set-file")),
+    "setcap": lambda a: _file_args(a)[1:],
+    "rmdir": lambda a: _file_args(a),
+    "perl": lambda a: _perl_files(a),
+})
+for _x in ("tar", "gtar", "bsdtar"):     # session 8: an extractor without -C writes into the cwd
+    GIT_DIR_WRITERS[_x] = (lambda a: _tar_files(a) or (["."] if _tar_mode(a) == "x" else []))
+GIT_DIR_WRITERS["unzip"] = lambda a: (_outputs(a, ("-d",)) + [x[2:] for x in a if str(x).startswith("-d") and len(x) > 2]
+                                      or (["."] if not any(str(x).startswith(("-l", "-t", "-p", "-Z", "-v")) for x in a)
+                                          else []))
+GIT_DIR_WRITERS["cpio"] = lambda a: _cpio_files(a) or (["."] if _cpio_extract(a) else [])
+for _x in ("7z", "7za", "7zr"):
+    GIT_DIR_WRITERS[_x] = (lambda a: [x[2:] for x in a if str(x).startswith("-o") and len(x) > 2]
+                           or (["."] if a and str(a[0]) in ("x", "e") else []))
+
 REDIRECT_WRITES = (">", ">>", ">|", "<>", "&>", "&>>")
 
 
@@ -1570,6 +2188,8 @@ def redirect_writes_git(w, st):
                 return False        # bash refuses the redirection: nothing is written
             w = W([a for a in alts if a != ""][0])
     text = str(w)
+    if STDIN_MARK in text and st.stdin_git:
+        raise Unjudged("a redirection target comes from stdin, which names .git; the guard cannot judge it")
     if getattr(w, "lit", True):
         return writes_git_dir(text, st)
     if "$(" in text or "`" in text:
@@ -1578,6 +2198,52 @@ def redirect_writes_git(w, st):
     if "$" not in t or expand(t, st.cwd) is not None:
         return writes_git_dir(t, st)
     return ".git" in t.split("/")
+
+
+# Session 8: programs that only pass data through a pipe (they never run it).
+PURE_FILTERS = {"cat", "tee", "grep", "egrep", "fgrep", "rg", "sort", "uniq", "head", "tail", "wc", "cut", "less",
+                "more", "diff", "cmp", "jq", "nl", "column", "od", "hexdump", "xxd", "sha256sum", "md5sum"}
+
+
+def names_git(text):
+    """Does `text` name a `.git` path — a component `.git`, or a glob component
+    that matches `.git` (`.g*`, `.*`)? (session 8: a pipe or herestring that
+    feeds xargs its targets)."""
+    for comp in str(text).replace("\\0", " ").split("/"):
+        for part in comp.split():
+            if part == ".git" or part.endswith("/.git") or \
+                    (any(ch in part for ch in "*?[") and fnmatch.fnmatchcase(".git", part.strip("'\"")) and part != "*"):
+                return True
+    return ".git" in str(text).split("/")
+
+
+EXECUTORS = {"parallel", "at", "batch", "newgrp", "eval", "source", ".", "xargs"} | SHELLS
+EXEC_WORDS = re.compile(r"\b(system|exec|execvp?|popen|subprocess|spawn|eval|Popen|check_output)\b")
+EXEC_SUBCOMMANDS = {"exec", "run"}      # `docker exec …` names a subcommand, not a script call
+
+
+def _may_execute(words):
+    """A pipe consumer that may RUN what it reads (session 8): a shell (not
+    `-n`), parallel, at/batch, xargs feeding a shell, or a program whose
+    script text calls system/exec/popen/subprocess/eval. A data program —
+    sed, awk '{print}', python3 printing — does not."""
+    b = os.path.basename(str(words[0]))
+    if b in SHELLS:
+        return not _syntax_check_only(words)
+    if b in EXECUTORS:
+        return True
+    return any(EXEC_WORDS.search(str(w)) for w in words[1:] if str(w) not in EXEC_SUBCOMMANDS)
+
+
+def _reserved_text(text, st):
+    """Would `text`, run as a shell script here, be refused? (session 8)"""
+    try:
+        check_text(text, st.child(), MAX_DEPTH)
+    except Deny:
+        return True
+    except Exception:       # noqa: BLE001 — unparsable data is data
+        return False
+    return False
 
 
 def echoed_text(words):
@@ -1600,17 +2266,24 @@ def piped_script(words):
         w = unwrap(list(words), env)
     except (Deny, Unjudged):
         return False
-    if not w or os.path.basename(w[0]) not in SHELLS:
+    if w and os.path.basename(w[0]) in ("at", "batch", "newgrp"):
+        return True         # session 8: they run the script on their stdin
+    if not w and words and os.path.basename(str(words[0])) == "parallel":
+        return True         # parallel with no command runs each stdin line
+    if w and w[0] in (".", "source") and w[1:2] in (["/dev/stdin"], ["-"], ["/dev/fd/0"]):
+        return True
+    if not w or os.path.basename(w[0]) not in SHELLS or _syntax_check_only(w):
         return False
     rest = w[1:]
     j = 0
     while j < len(rest) and rest[j][:1] in ("-", "+") and rest[j] != "-":
-        if rest[j] in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-            j += 2; continue
+        if rest[j] in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") or \
+                (not rest[j].startswith("--") and rest[j][-1:] in ("o", "O") and len(rest[j]) > 2):
+            j += 2; continue        # session 8: `-euo pipefail` — the cluster's o takes the next word
         if not rest[j].startswith("--") and "c" in rest[j][1:]:
             return j + 1 >= len(rest)
         j += 1
-    return j >= len(rest) or rest[j] in ("-", "/dev/stdin", "/dev/fd/0")
+    return j >= len(rest) or rest[j] in ("-", "/dev/stdin", "/dev/fd/0") or str(rest[j]) in ("<(cat)", "<(cat -)")
 
 
 class TooDeep(Exception):
@@ -1698,6 +2371,10 @@ class _Walk:
             words = [assign_word(a, self.data) for a in c.get("Assigns") or []] + \
                     expand_braces([word(a, self.data) for a in c.get("Args") or []])
             here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
+            prev_stdin = st.stdin_git
+            if any(names_git(resolve_vars(str(h), st)) for h in here) or \
+                    any(r.get("Op") == "<" and names_git(str(word(r.get("Word"), self.data))) for r in redirs):
+                st.stdin_git = True
             if not c.get("Args"):
                 self.assigns(c.get("Assigns") or [], st)
             else:
@@ -1705,7 +2382,10 @@ class _Walk:
             if pipe_src and words and piped_script(words):
                 check_text(echoed_text(pipe_src), st.child(), self.depth + 1)
             if words:
-                check_words(words, here, st, self.depth)
+                try:
+                    check_words(words, here, st, self.depth)
+                finally:
+                    st.stdin_git = prev_stdin
         elif t == "BinaryCmd":
             if c.get("Op") in ("|", "|&"):
                 self.pipeline(c, st)
@@ -1727,11 +2407,27 @@ class _Walk:
                 self.stmts(node.get("Then") or [], st)
                 node = node.get("Else")
         elif t == "WhileClause":
-            self.stmts(c.get("Cond") or [], st)
+            here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
+            cond = c.get("Cond") or []
+            if here and len(cond) == 1 and (cond[0].get("Cmd") or {}).get("Type") == "CallExpr":
+                # session 8: `while read D; do …; done <<< W` — the loop's herestring feeds the read
+                self.binds([word(a, self.data, braces=False) for a in cond[0]["Cmd"].get("Args") or []], here, st)
+                self.stmts(c.get("Do") or [], st)
+            self.stmts(cond, st)
             self.stmts(c.get("Do") or [], st)
         elif t == "ForClause":
             self.substs(c.get("Loop"), st)
             name = ((c.get("Loop") or {}).get("Name") or {}).get("Value")
+            items = (c.get("Loop") or {}).get("Items")
+            if name and items:      # session 8: the body once per literal item (the first 16)
+                vals = expand_braces([word(w, self.data) for w in items])
+                for v in vals[:16]:
+                    t = resolve_vars(str(v), st)
+                    if "$" in t or "`" in t or any(ch in t for ch in "*?["):
+                        continue
+                    sub_st = st.child()
+                    sub_st.vars[name] = t
+                    self.stmts(c.get("Do") or [], sub_st)
             if name:
                 st.vars[name] = None        # session 7: the loop variable is not the value it had before
             self.stmts(c.get("Do") or [], st)
@@ -1748,12 +2444,16 @@ class _Walk:
         elif t == "DeclClause":     # session 7: export/declare/local/readonly/typeset set names
             self.substs(c, st)
             variant = (c.get("Variant") or {}).get("Value", "")
-            self.assigns(c.get("Args") or [], st, export=variant == "export")
+            flags = "".join(str(word(a["Value"], self.data, braces=False))[1:] for a in c.get("Args") or []
+                            if a.get("Naked") and a.get("Value") is not None
+                            and str(word(a["Value"], self.data, braces=False)).startswith("-"))
+            self.assigns(c.get("Args") or [], st, export=variant == "export" or "x" in flags,
+                         nameref="n" in flags)
         else:   # TestClause, ArithmCmd, LetClause, TestDecl: only what they expand runs
             self.substs(c, st)
         self.heredocs(s, redirs, st)
 
-    def assigns(self, assigns, st, export=False):
+    def assigns(self, assigns, st, export=False, nameref=False):
         """`NAME=value` that persists in the shell (no command; or a
         declaration — export/declare/local/readonly/typeset): the walk keeps
         the value when it can name it (session 6), else marks the name unknown.
@@ -1762,12 +2462,35 @@ class _Walk:
         GIT_CONFIG_* name is remembered (check_git)."""
         for a in assigns:
             name = (a.get("Name") or {}).get("Value", "")
+            if not name and a.get("Naked") and a.get("Value") is not None:
+                # session 8: `declare $X=v` — a name the walk can resolve
+                t = resolve_vars(str(word(a["Value"], self.data, braces=False)), st)
+                m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", t, re.S)
+                if m and not t.startswith("-"):
+                    st.vars[m.group(1)] = None if "$" in m.group(2) else m.group(2)
+                    if export:
+                        st.exported[m.group(1)] = st.vars[m.group(1)]
+                continue
             if not name:
                 continue            # a declaration's option word (-r, -x)
             if export and (name in GIT_CONFIG_ENV or name.startswith(GIT_CONFIG_ENV_PREFIXES)):
                 st.git_config_env = True
+            if nameref:             # session 8: `declare -n R=D`
+                v = word(a.get("Value"), self.data, braces=False) if a.get("Value") is not None else W("")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(v)):
+                    st.namerefs[name] = str(v)
+                continue
+            name = st.namerefs.get(name, name)
             if a.get("Index") is not None:
-                st.vars[name] = None
+                iw = word(a["Index"], self.data, braces=False) if a["Index"].get("Parts") else W("")
+                v = word(a.get("Value"), self.data, braces=False) if a.get("Value") is not None else W("")
+                t = resolve_vars(str(v), st)
+                ok = str(iw).isdigit() and "$" not in t
+                st.vars["%s[%s]" % (name, iw if ok else "?")] = t if ok else None
+                if ok and str(iw) == "0":
+                    st.vars[name] = t
+                elif not ok:
+                    st.vars[name] = st.vars.get(name) if name in st.vars else None
                 continue
             if a.get("Array") is not None:
                 for k in [k for k in st.vars if k.startswith(name + "[")]:
@@ -1791,6 +2514,8 @@ class _Walk:
                 prev = st.vars.get(name, UNKNOWN_VAR) if name in st.vars else None
                 t = None if (t is None or prev is None or prev == UNKNOWN_VAR) else prev + t
             st.vars[name] = t
+            if export:
+                st.exported[name] = t
             for k in [k for k in st.vars if k.startswith(name + "[")]:
                 del st.vars[k]
 
@@ -1827,6 +2552,21 @@ class _Walk:
             for w in words[1:]:
                 if not w.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(w)):
                     st.vars[str(w)] = None
+        elif b == "set" and "--" in words[1:]:      # session 8: the positionals
+            for k in [k for k in st.vars if k.isdigit() and k != "0"]:
+                del st.vars[k]
+            for i, w in enumerate(words[words.index("--") + 1:], 1):
+                t = resolve_vars(str(w), st)
+                st.vars[str(i)] = None if "$" in t else t
+        elif b == "alias":                          # session 8: shell aliases (judged where used)
+            for w in words[1:]:
+                n, eq, v = str(w).partition("=")
+                if eq and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", n):
+                    st.sh_aliases[n] = v
+        for w in words[1:]:                         # session 8: `${X:=d}` assigns an unset X
+            for m in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=([^}$`]*)\}", str(w)):
+                if m.group(1) not in st.vars and m.group(1) not in _G["env"]:
+                    st.vars[m.group(1)] = m.group(2)
 
     def pipeline(self, c, st):
         """Every member of a pipeline runs in a subshell: its cd never reaches
@@ -1845,17 +2585,47 @@ class _Walk:
         flat(c["X"])
         flat(c["Y"])
         pipe_src = None
+        upstream_git = False        # session 8: an earlier member names .git (its words)
+        literal_src = None          # session 8: the head's echo/printf text, and whether a filter changed it
+        transformed = False
+        generated = False           # a member that generates text the guard cannot read (not curl/wget: G6)
         for i, m in enumerate(members):
-            saved = st.save()
-            self.cmd(m, st, pipe_src if i else None)
-            st.restore(saved)
             mc = m.get("Cmd") or {}
             words = [word(a, self.data) for a in mc.get("Args") or []] if mc.get("Type") == "CallExpr" else []
             b = os.path.basename(words[0]) if words else ""
+            if _G["loop"] and i and words:
+                env = {}
+                try:
+                    uw = unwrap(list(words), env)
+                except (Deny, Unjudged):
+                    uw = words
+                reads_script = piped_script(words) or (
+                    uw and uw[0] in (".", "source") and uw[1:2] in (["/dev/stdin"], ["-"], ["/dev/fd/0"])) or \
+                    (b == "parallel" and not uw)        # parallel with no command runs its stdin
+                if reads_script and (transformed or generated):
+                    raise Unjudged("a shell reads a script from a pipe the guard cannot read (it is generated "
+                                   "or transformed upstream)")
+                if literal_src is not None and not reads_script and uw and _may_execute(uw) and \
+                        _reserved_text(literal_src, st):
+                    raise Unjudged("a reserved command is piped into a program that may run it (%s)"
+                                   % os.path.basename(uw[0]))
+            saved = st.save()
+            st.stdin_git = st.stdin_git or upstream_git
+            self.cmd(m, st, pipe_src if i else None)
+            st.restore(saved)
+            if any(names_git(resolve_vars(str(w), st)) for w in words[1:]):
+                upstream_git = True
             if i == 0:
                 pipe_src = words if b in ("echo", "printf") else None
-            elif b not in ("tee", "cat"):
-                pipe_src = None
+                literal_src = echoed_text(words) if b in ("echo", "printf") and \
+                    all(getattr(w, "lit", True) for w in words) else None
+                generated = b == "xargs"
+            else:
+                if b not in ("tee", "cat"):
+                    pipe_src = None
+                if b and b not in ("tee", "cat") and not piped_script(words):
+                    transformed = transformed or literal_src is not None
+                    generated = generated or b == "xargs"
 
     def heredocs(self, s, redirs, st):
         """A heredoc body a local shell reads is run (GUARD_PY split_heredocs,

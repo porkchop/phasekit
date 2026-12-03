@@ -1047,6 +1047,23 @@ class ReviewSession7(_Fixture):
                          (94, 53))
 
 
+class ReviewSession8(_Fixture):
+    """C1 stage 4, session 8: every round-4 probe (scratchpad review-guard4/,
+    1,942 unique rows) with the guard's verdict, in tests/fixtures/
+    guard-review-s8.json. A row carrying `prober` is one where this record
+    DISAGREES with the prober's expectation — each named, with its reason, in
+    docs/c1/STAGE4.md "Session 8"."""
+
+    def test_every_round_4_probe(self):
+        rows = json.loads((REPO_ROOT / "tests" / "fixtures" / "guard-review-s8.json").read_text(encoding="utf-8"))
+        for r in rows:
+            with self.subTest(command=r["command"], loop=r["loop"]):
+                verdict, line = self.judge(r["command"], r["loop"])
+                self.assertEqual(verdict, r["verdict"], line)
+        self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
+                          sum(1 for r in rows if "prober" in r)), (1942, 1353, 49))
+
+
 REVIEW_REFUSED = sum(1 for _c, _l, w in REVIEW_GUARD if w is not None)
 REVIEW_ALLOWED = sum(1 for _c, _l, w in REVIEW_GUARD if w is None)
 
