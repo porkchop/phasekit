@@ -477,6 +477,8 @@ class ExitCodes(unittest.TestCase):
                 continue
             declared = {int(c) for c in spec["codes"]}
             found = set()
+            if retired(spec) and not (REPO_ROOT / rel).exists():
+                continue    # C1 stage 4: a retired file the engine no longer carries exits nothing
             for path in (loop_sources() if rel == LOOP_REL else [REPO_ROOT / rel]):
                 if path.suffix != ".json":
                     found |= literal_exit_codes(path)
@@ -494,10 +496,10 @@ class ExitCodes(unittest.TestCase):
             spec = manifest()["exit_codes"][rel]
             declared = {int(c) for c in spec["codes"]}
             if retired(spec):
-                # C1: the Stop hook is retired — its file stays a no-op that
-                # only ever exits 0 (the `retired` text says so)
-                self.assertEqual(literal_exit_codes(REPO_ROOT / rel), {0}, rel)
-                self.assertIn(0, declared, rel)
+                # C1: the Stop hook is retired (stage 3) and its file dropped
+                # (stage 4, design 5.1) — the `retired` text says so
+                self.assertFalse((REPO_ROOT / rel).exists(), rel)
+                self.assertIn("file is removed", spec["retired"], rel)
                 continue
             self.assertEqual(declared, literal_exit_codes(REPO_ROOT / rel), rel)
 

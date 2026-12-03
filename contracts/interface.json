@@ -1978,7 +1978,7 @@
         "2": "block the stop (Stop-hook contract): no verdict artifact newer than the iteration marker; bounded to PHASEKIT_STOP_BLOCK_LIMIT blocks per iteration"
       },
       "passthrough": null,
-      "retired": "v1.0.0 (C1, design 1.1): the Stop hook is retired and unwired (plugin/hooks/hooks.json, templates/settings.template.json); the file stays a no-op that exits 0, so a project whose settings still wire it is never blocked. The verdict is the turn's structured output (design 4.2)."
+      "retired": "v1.0.0 (C1, design 1.1): the Stop hook is retired and unwired (plugin/hooks/hooks.json, templates/settings.template.json), and the file is removed from the engine (C1 stage 4, design 5.1): a project whose settings still wire it is never blocked (a missing Stop-hook script is a non-blocking error; `phasekit migrate` strips the wiring), and the plugin dispatches the name to a no-op. The verdict is the turn's structured output (design 4.2)."
     },
     ".claude/hooks/deny-dangerous-commands.sh": {
       "codes": {

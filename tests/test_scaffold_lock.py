@@ -234,7 +234,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         self.assertTrue(_in_head(self.proj, LOCK))
 
     def age(self):
-        (self.proj / ".claude" / "hooks" / "require-verdict.sh").unlink()
+        (self.proj / ".claude" / "hooks" / "wrapup-nudge.sh").unlink()
         _git(self.proj, "add", "-A")
         _git(self.proj, "commit", "-qm", "aged")
 
@@ -256,7 +256,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         self.assertTrue(subject.startswith("chore(scaffold): phasekit upgrade "), subject)
         files = _git(self.proj, "show", "--name-status", "--format=", "HEAD").stdout.splitlines()
         self.assertIn(f"D\t{LOCK}", files)
-        self.assertIn("A\t.claude/hooks/require-verdict.sh", files)
+        self.assertIn("A\t.claude/hooks/wrapup-nudge.sh", files)
 
     def test_idempotent(self):
         self.age()
@@ -325,7 +325,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         # F1: porcelain `git diff --cached --name-only` folded the project's
         # staged deletion of tools/rv.sh into a rename onto the hook the
         # upgrade re-adds, so the plain commit carried it.
-        hook = ".claude/hooks/require-verdict.sh"
+        hook = ".claude/hooks/wrapup-nudge.sh"
         (self.proj / "tools").mkdir()
         _git(self.proj, "mv", hook, "tools/rv.sh")
         _git(self.proj, "commit", "-qm", "move the hook")

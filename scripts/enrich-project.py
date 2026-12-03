@@ -2592,31 +2592,13 @@ STACK_CONVENTIONS_TEMPLATES = {
 
 # Always-installed files that aren't enumerated by the typed sections of the
 # scaffold manifest (scaffold root + container files).
+# C1 stage 4 (design 5.2, D-C1-2): phasekit_core/ is NOT installed into a
+# vendored project — the core refuses to run one (scripts/run-until-done.sh,
+# the vendored-run-target convention); the engine (a pin's store copy, a
+# checkout) carries the package. Its registry entries in
+# capabilities/project-capabilities.yaml stay.
 ALWAYS_INSTALLED_FILE_PATHS = (
     "CONTINUE_PROMPT.txt",
-    "phasekit_core/__init__.py",
-    "phasekit_core/__main__.py",
-    "phasekit_core/branch.py",
-    "phasekit_core/cli.py",
-    "phasekit_core/commit.py",
-    "phasekit_core/ctx.py",
-    "phasekit_core/gate.py",
-    "phasekit_core/hooks.py",
-    "phasekit_core/journal.py",
-    "phasekit_core/jsonio.py",
-    "phasekit_core/landing.py",
-    "phasekit_core/learnings.py",
-    "phasekit_core/ledger.py",
-    "phasekit_core/loop.py",
-    "phasekit_core/plan.py",
-    "phasekit_core/prompt.py",
-    "phasekit_core/recover.py",
-    "phasekit_core/refusals.py",
-    "phasekit_core/runner.py",
-    "phasekit_core/turn.py",
-    "phasekit_core/verdict-schema.json",
-    "phasekit_core/watchdog.py",
-    "phasekit_core/wrapup.py",
     "contracts/interface.json",
     "scripts/container-setup.sh",
     "scripts/phasekit-launch.py",

@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ENRICH = REPO_ROOT / "scripts" / "enrich-project.py"
 SURFACES = REPO_ROOT / "scripts" / "release-surfaces.py"
 LOOP = REPO_ROOT / "scripts" / "run-until-done.sh"
-REINSTALLED = ".claude/hooks/require-verdict.sh"
+REINSTALLED = ".claude/hooks/wrapup-nudge.sh"   # C1 stage 4: was require-verdict.sh (dropped, design 5.1)
 NO_SUCH_IMAGE = "phasekit-test-no-such-runner-image"
 
 

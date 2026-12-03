@@ -19,12 +19,11 @@ file is a no-op, the counter and the limit are declared retired in the
 contract and gone from the loop's transient family) and the case-4 behaviour
 that replaces it. Mapping from the 29 tests of the hook (395cd98):
 
-  HappyPath (4), InertOutsideTheLoop (5)   -> TheFileIsANoOp (always exit 0,
-                                              never a counter, never a line)
-  Blocking (7), StaleArtifacts... (3)      -> TheFileIsANoOp (the block cases
-                                              now allow) + SilenceIsTheReask
+  HappyPath (4), InertOutsideTheLoop (5)   -> stage 3 TheFileIsANoOp; stage 4
+                                              TheFileIsGone (dropped)
+  Blocking (7), StaleArtifacts... (3)      -> SilenceIsTheReask
                                               (the moves the block named)
-  WiringTest.test_hook_parses/executable   -> kept (the file still ships)
+  WiringTest.test_hook_parses/executable   -> TheFileIsGone (C1 stage 4: dropped)
   WiringTest registration (3)              -> Unwired (template, own settings,
                                               plugin, capabilities, probe)
   WiringTest vocabulary/transient/cleanup  -> TheContractDeclaresTheRetirement
@@ -40,11 +39,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
-from _layout import hook_argv
 
 try:
     from test_run_until_done_v060 import LoopHarness, VERIFY_OK
@@ -62,67 +59,28 @@ VERDICTS = " ".join(ctx.VERDICT_ARTIFACTS)
 RETIRED = "v1.0.0 (C1, design 1.1)"
 
 
-class TheFileIsANoOp(unittest.TestCase):
-    """Unwired, the file still ships (a project whose own settings name it is
-    never blocked and never errors): exit 0, silent, no counter — whatever the
-    loop's environment and whatever the artifacts say."""
+class TheFileIsGone(unittest.TestCase):
+    """C1 stage 4 (design 5.1): the unwired no-op is DROPPED with the installer
+    fixtures that aged it (they age wrapup-nudge.sh now). A project whose own
+    settings still wire it is never blocked: a missing Stop-hook script is a
+    non-blocking error, `phasekit migrate` strips the wiring, and the plugin
+    dispatches the name to a no-op (Unwired, below). Replaces the stage-3
+    TheFileIsANoOp class (exit 0 whatever the environment)."""
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="pk-verdict-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.artifacts = self.tmp / "artifacts"
-        self.artifacts.mkdir()
-        self.marker = self.tmp / "iter-marker"
-        self.marker.touch()
+    def test_the_engine_no_longer_carries_it(self):
+        self.assertFalse(HOOK.exists())
+        tracked = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "--", str(HOOK)],
+                                 capture_output=True, text=True).stdout
+        self.assertEqual(tracked.strip(), "")
 
-    def run_hook(self, **overrides):
-        env = dict(os.environ, PHASEKIT_VERDICT_ARTIFACTS=VERDICTS, PHASEKIT_ARTIFACTS_DIR=str(self.artifacts),
-                   PHASEKIT_ITER_MARKER=str(self.marker))
-        for k, v in overrides.items():
-            if v is None:
-                env.pop(k, None)
-            else:
-                env[k] = v
-        return subprocess.run(hook_argv(HOOK), input=json.dumps({"session_id": "x", "hook_event_name": "Stop"}),
-                              capture_output=True, text=True, env=env, timeout=30)
+    def test_the_installer_no_longer_installs_it(self):
+        caps = (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("      - require-verdict\n", caps)
+        self.assertNotIn("  require-verdict:\n", caps)
 
-    def test_no_verdict_no_longer_blocks_the_stop(self):
-        for _ in range(3):
-            r = self.run_hook()
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stderr, "")
-        self.assertFalse((self.artifacts / ".stop-hook-blocks").exists())
-
-    def test_the_retired_limit_changes_nothing(self):
-        for limit in ("0", "1", "lots"):
-            with self.subTest(limit=limit):
-                self.assertEqual(self.run_hook(PHASEKIT_STOP_BLOCK_LIMIT=limit).returncode, 0)
-
-    def test_a_stale_or_a_fresh_artifact_changes_nothing(self):
-        for fresh in (False, True):
-            p = self.artifacts / "phase-approval.json"
-            p.write_text('{"ok": true}\n')
-            t = time.time() + (5 if fresh else -60)
-            os.utime(p, (t, t))
-            self.assertEqual(self.run_hook().returncode, 0)
-
-    def test_outside_the_loop_too(self):
-        for var in ("PHASEKIT_VERDICT_ARTIFACTS", "PHASEKIT_ARTIFACTS_DIR", "PHASEKIT_ITER_MARKER"):
-            with self.subTest(unset=var):
-                self.assertEqual(self.run_hook(**{var: None}).returncode, 0)
-
-    def test_hook_parses(self):
-        r = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_hook_is_executable(self):
-        self.assertTrue(os.access(HOOK, os.X_OK), "hooks must ship executable")
-
-    def test_the_file_says_it_is_retired_and_restates_no_vocabulary(self):
-        text = HOOK.read_text(encoding="utf-8")
-        self.assertIn("RETIRED (C1 stage 3", text)
-        for name in ("project-complete.json", "scope-refusal.json", "light-escalation.json"):
-            self.assertNotIn(name, text)
+    def test_a_migrate_still_strips_old_wiring(self):
+        pin = (REPO_ROOT / "scripts" / "phasekit-pin.py").read_text(encoding="utf-8")
+        self.assertRegex(pin, r'ENGINE_HOOKS = \([^)]*"require-verdict"')
 
 
 class Unwired(unittest.TestCase):
@@ -156,8 +114,9 @@ class Unwired(unittest.TestCase):
 
     def test_capabilities_mark_it_retired(self):
         caps = (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text(encoding="utf-8")
-        entry = caps.split("  require-verdict:\n", 1)[1].split("\n\n", 1)[0]
+        entry = caps.split("  # require-verdict (.claude/hooks/require-verdict.sh)", 1)[1].split("\n\n", 1)[0]
         self.assertIn("RETIRED (C1 stage 3", entry)
+        self.assertIn("DROPPED (C1 stage 4", entry)
 
     def test_the_prompt_teaches_the_correction_before_the_loop_has_to(self):
         text = (REPO_ROOT / "CONTINUE_PROMPT.txt").read_text(encoding="utf-8")
