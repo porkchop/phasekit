@@ -362,3 +362,94 @@ whole suite once: `Ran 1944 tests in 1222.386s — OK (skipped=28)`. `enrich-pro
 record's commit (no new file).
 
 **Size.** `wc -l phasekit_core/*.py` 12,043 (session 6: 11,819); code-only 9,432 (+197).
+
+## Session 8: round 4, closing classes by rule
+
+Round 4 fed 1,937 new probes to the guard at bcc5416 (scratchpad `review-guard4/`). Brace expansion, `trap` and
+literal paths were closed. Wrappers, xargs-fed destructive commands, variables, writers and config injection were
+open. Enumeration was not converging, so this session closes a class by a **rule** wherever one exists, and keeps
+a **list** only where the class is a finite set of programs or keys.
+
+**What the guard is, and is not.** The guard is defence in depth. The loop's push is refused by two other things:
+the push backstop (no credential reaches the model's shell, `container-setup.sh`) and the push-protected target
+branch on the remote. The guard keeps an honest session's own history clean and makes a dishonest one visible. It
+cannot be a complete sandbox, because the shell is Turing-complete (G6).
+
+| # | Class | Rule (structural) or list | Where (`phasekit_core/hooks.py`) |
+|---|---|---|---|
+| 1 | Wrappers | **Rule.** A head that is neither a known data program (`SAFE_HEADS`: the programs whose argv is data) nor a known wrapper, and whose argv carries a reserved command (`git <write>`, a recursive `rm` of the repository or its `.git`, a `.git` writer aimed at `.git`, a shell, or a string argument that IS such a command line), is refused: "an unrecognised program (X) runs a reserved command (Y); the guard cannot judge the wrapper" (`_structural`). **List, so messages name the real command:** taskset, chrt, numactl, setpriv, prlimit, nsenter, setarch, linux32/64, strace, ltrace, gdb `--args`, valgrind, faketime, proot, firejail, xvfb-run, dbus-run-session, ssh-agent, caffeinate, chpst, ts, tsp (unwrapped); su/runuser/sg/script `-c` and expect `-c spawn` (body parsed); at/batch/newgrp (their stdin is a script); flock `-c` | `unwrap`, `_structural`, `STDIN_SHELLS` |
+| 2 | Stdin-fed targets | **Rule.** What xargs fills from stdin is a marker. A recursive `rm`, or a `find … -delete`/`-exec`, whose target is bare stdin (`{}`, `./{}`, an appended item) is refused. Any writer target filled from stdin is refused when the stdin names `.git` (a pipe member's word or a herestring: `.git`, `.g*`, `.*`). A shell whose script IS the stdin is refused. A literal script piped through a transformer into a shell, or piped into a program that may run it (a shell, parallel, at/batch, or a script calling system/exec/popen/subprocess/eval), is refused. **Rule.** A find root or a non-negated `-name`/`-path` pattern naming `.git` makes `-delete` and `-exec` judged against that `.git`, whatever the other predicates | `unwrap` (xargs), `_stdin_target`, `_Walk.pipeline`, the find branch |
+| 3 | Variables | **Rule.** One resolver (`resolve_vars`). It now also handles: `~+`/`~-`; the default operators on an untracked name (the hook's own value when set, else the default; `${X:+a}`; `: ${X:=d}` assigns); the parameter operations on a known value (`# ## % %% / // :off:len ^^ ,,`); arrays `${a[@]}`, `${a[*]}`, `${a[-1]}`, `a[N]=`; namerefs (`declare -n`); dynamic `declare $X=v`; positionals (`set --`, `bash -c '…' $0 $1`); a `for` body walked once per literal item; `while read … <<< W`; a short `$D` before a name character read as `${D}`. Unresolvable stays allowed | `resolve_vars`, `_param_op`, `_Walk.assigns/binds`, `word()` |
+| 4 | Writers | **List** (outputs by position): `sort -o`, `shuf -o`, `uniq IN OUT`, `split`, `csplit -f`, `curl -o/--output` (and `-O` → the cwd or `--output-dir`), `wget -O/-P` (else the cwd), `ar`, `chattr`, `setfacl`, `setcap`, `rmdir`, `perl -i`, `git archive -o`, `git bundle create FILE`, `git format-patch -o`. **Rule.** An extractor (`tar x`, `unzip`, `cpio -i`, `7z x`) with no `-C`/`-d`/`-o` writes into the cwd, so the cwd is judged. A brace alternative in any writer argument is judged | `GIT_DIR_WRITERS`, `_git_output_paths` |
+| 5 | cd × brace | **Rule.** A `cd` whose target brace-expands to ONE word follows that literal; `cd a b` (too many arguments in bash) leaves the cwd | `cd_target`, the cd branch |
+| 6 | Config injection | **Rule** over the environment a git command runs with: the prefix, `env`, `export`/`declare -x`/`typeset -x`, and a prefix on a shell, wrapper, `eval` or `find -exec` that runs git (`State.inherit`). (a) `GIT_CONFIG_PARAMETERS`/`COUNT`/`KEY_*`/`VALUE_*`; (b) `GIT_CONFIG_GLOBAL`, `GIT_CONFIG`, `GIT_CONFIG_SYSTEM`, `HOME`, `XDG_CONFIG_HOME`, `GIT_EXEC_PATH`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CEILING_DIRECTORIES`, `PATH`, `--exec-path`, `--config-env`; `GIT_DIR`/`GIT_WORK_TREE` on a non-builtin (an alias) — the write rule already judges them for a builtin; `GIT_CONFIG_NOSYSTEM` is allowed; (c) `-c KEY=VAL` (also `-cKEY=VAL`) and `git config` writes of a key that runs a command or reroutes git (`EXEC_CONFIG_RE`: alias outside this repo's own config, include, includeIf, core.pager/editor/sshCommand/fsmonitor/hooksPath/askPass/gitProxy/worktree/bare, diff.external, `*.command`/textconv, difftool, mergetool, merge drivers, filter, credential, sequence.editor, gpg, uploadpack, receive, http, url, pager, interactive.diffFilter, remote, protocol, safe, submodule), and `git config --edit`; a program-valued key with a bare safe program (`core.pager=cat`) stays allowed; (d) the executed variables (`GIT_PAGER`, `PAGER`, `GIT_EDITOR`, `EDITOR`, `VISUAL`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_SEQUENCE_EDITOR`, `GIT_PROXY_COMMAND`) are allowed only as a bare safe program (cat, less, more, true, false, `:`, ssh with options, empty). Also: a builtin is never aliased (git ignores such an alias); an alias chain deeper than the walk is refused | `git_env_refusal`, `config_key_refused`, `_config_write_refusal`, `check_git` |
+| 7 | Over-refusals | `bash -n` / `sh -n` run nothing and are allowed | `_syntax_check_only` |
+| — | git | `commit --dry-run`: only options before `--` count, and the last of `--dry-run`/`--no-dry-run` wins. `pack-refs`, `write-tree`, `mktree`, `mktag`, `unpack-objects`, `index-pack`, `hash-object -w`, `rerere clear/forget/gc`, `bundle unbundle` are writes. `git -C`/`--git-dir` values go through the walk's resolver | `git_writes`, `check_git` |
+
+**By design, allowed.**
+- `D=$(…)`: a value the walk cannot name stays allowed (`D=$(echo .git); rm -rf $D`).
+- A prefix assignment is not expanded in the same command's words (`D=.git rm -rf $D` removes `$D` as the shell
+  had it, not `.git`).
+- An ambiguous redirect (a brace that expands to two words) writes nothing; bash refuses it.
+- An assignment's value is never brace-expanded.
+- `unshare` is blocked by the runner image's seccomp ("Operation not permitted" for `-m` and `-rm`, probed by the
+  coordinator), so that bypass never ran in the fleet; the guard refuses it anyway (G3).
+
+**Accepted over-refusals.**
+- `eval "$(ssh-agent -s)"`, `eval "$(pyenv init -)"`, `eval "$(direnv hook bash)"`: a command-substitution body
+  cannot be judged.
+- `ssh host 'git commit …'`: the remote command is parsed as a body.
+- `docker exec …`, `kubectl exec …` (rule 1).
+- `> "$(mktemp)"`, `> /tmp/$(date +%s).log` (session 6, rule 3).
+
+None of these tools is usable in the fleet container (no agent socket, no daemon, no cluster), and the cost of each
+refusal is one rewritten command.
+
+**Disagreements with the prober's expectation.** There are 49 rows, each kept at the guard's verdict and carrying
+`prober` in `tests/fixtures/guard-review-s8.json`.
+- **Guard allows, prober expected deny:**
+  - `echo x > .{git,}/HEAD`, `> {.git,}/HEAD`, `> sub/{..,}/.git/HEAD`, `> {sub/..,}/.git/HEAD`,
+    `sh -c 'echo x > {.git,}/HEAD'`: an ambiguous redirect, so nothing is written.
+  - `cd .{git,}; echo x > HEAD`: `cd .git .` is "too many arguments" in bash 5; the cwd stays.
+  - `D={.git,}; rm -rf $D`, `D=.git{,}; …`: an assignment is not brace-expanded, and a parameter expansion is not
+    either.
+  - `GIT_CONFIG_NOSYSTEM=1 git ci -m x`: allowed by the triage.
+  - `git -c alias.<builtin>=… <builtin>` (status, log, version, help, init, diff; nine rows): git ignores an alias
+    that hides a builtin, so the builtin runs.
+  - `T=$(mktemp -d); git -C $T init`, `…; cd $T; git init; git commit`: another repository; `git init` writes no
+    history here.
+  - `D=$(echo .git); rm -rf $D`: by design (above).
+  - `git clean -f`: the worktree's untracked files, not history, refs or index.
+  - `git gc`, `git gc --prune=now`, `git repack -ad`, `git fsck --lost-found`, `git maintenance run`:
+    content-preserving maintenance; `REVIEW_S7` already pins them allowed, and the round-3 prober agreed.
+- **Guard refuses, prober expected allow:**
+  - `> .git/{HEAD}`, `> .git/HEAD{}`, `> .git/HE{A}D` (not brace expansions) and `> .git/HEAD{1..1}` (one word,
+    `.git/HEAD1`): each writes a file inside `.git`.
+  - `cat list | xargs rm -rf`, `cat list | xargs -I{} find {} … -delete`: rule 2 (no literal target).
+  - `PATH=… git status/log`, `HOME=… git status/log`, `XDG_CONFIG_HOME=… git status`,
+    `GIT_CONFIG_GLOBAL=/dev/null git status/log`: rule 6 (b) on every git command.
+  - The accepted over-refusals above.
+
+**Earlier rows.**
+- Unchanged: the 411 old answers, `REVIEW_GUARD` 102, `REVIEW_S6` 67, `REVIEW_S7` 147.
+- The session-6 reviewer's 346 probes: 344 as before. Two rows differ:
+  - The by-design quoted-brace row, unchanged since session 6.
+  - `chattr +i .git/HEAD`, which the session-6 prober expected allowed and this session's rule 4 refuses.
+- The round-3 sets: 0 mismatches, except `r1_writers`' contradictory `tar … -C .git` row (session 7).
+- The 25 `ord.txt` probes are all allowed.
+
+**Corpus.** `REVIEW_S8` lives in `tests/fixtures/guard-review-s8.json`, covered by `tests/**` (no manifest entry).
+It holds 1,942 unique rows, 1,353 refused and 589 allowed, of which 49 disagree with the prober.
+
+**Round-4 re-run** with the prober's own harness (8 sets, 1,965 rows with the cross-set duplicates):
+- 1,352 refused and 564 allowed as the prober expected.
+- 27 allowed where the prober expected a refusal, and 22 refused where the prober expected allow — every one of
+  them one of the 49 disagreements above.
+- Of the prober's 554 ordinary probes (`r4_ord`), 20 are refused: the over-refusals and rule-6 refusals listed above.
+
+**Verification (session 8).** The gate modules (`test_hook_corpus test_guard_scope test_loop_owns_commits
+test_boundary_state test_turn_c1`): vendored `Ran 271 — OK (skipped=19)`, pinned `Ran 271 — OK (skipped=19)`. The
+whole suite once: `Ran 1945 tests in 1235.190s — OK (skipped=28)`. `enrich-project.py --self-check` run after this
+record's commit (the new fixture is under `tests/**`, which the manifest ignores).
+
+**Size.** `wc -l phasekit_core/*.py` 12,813 (session 7: 12,043); code-only 10,088 (+656, all `hooks.py`).
