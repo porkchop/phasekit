@@ -623,12 +623,14 @@ def run_verify_gate():
         if S.VERIFY_INVOKER == "loop":
             gate_pending_clear()
     land_moved = None
+    S.LAND_MOVED = None
     if S.VERIFY_INVOKER == "land" and footprint is not None:
         # T1 (design 5.2): the model is a live writer while a served gate
         # runs — what changed cannot be told from what the gate wrote. It is
         # reported, never restored and never judged here; the landing's own
         # gate (no model alive) judges this tree's footprint.
         land_moved, footprint = footprint, None
+        S.LAND_MOVED = land_moved
         out("  (the tree changed while the gate ran — %s; not restored: the model may be writing. This verdict is not reused; the landing's gate judges the tree as it is then.)"
             % ", ".join(land_moved))
     S.VERIFY_SECONDS_ACC += elapsed

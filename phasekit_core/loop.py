@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 
-from . import jsonio, journal, gate, branch, commit, recover, landing, ledger, refusals, wrapup, turn, prompt, cli
+from . import ctx, jsonio, journal, gate, branch, commit, recover, landing, ledger, refusals, wrapup, turn, prompt, cli
 from .ctx import (S, out, err, flush, git, git_ok, git_out, rev, now_s, now_iso, mkdir_p, rm_f, mktemp,
                   newer, read_text, VERDICT_ARTIFACTS)
 from .landing import LoopExit
@@ -305,8 +305,11 @@ def memo_stats_line():
 
 
 def exit_trap():
-    """run_until_done_exit_trap (7215-7252)."""
+    """run_until_done_exit_trap (7215-7252). C1 stage 4 (session 6): a TERM
+    arriving during the trap — a normal exit's included — is ignored, so it
+    can never raise out of main()."""
     from . import watchdog
+    ctx.TERM["fired"] = True
     try:
         turn.completion_guard_stop()
         watchdog.stop()
@@ -400,8 +403,8 @@ def main(engine_dir, root_dir, argv):
     os.environ["PHASEKIT_ARTIFACTS_DIR"] = S.ARTIFACTS_DIR
     S.PHASE_BOUND_PARTIALS = _int_env("PHASEKIT_PHASE_BOUND_PARTIALS", 8)
     S.PHASE_BOUND_SESSIONS = _int_env("PHASEKIT_PHASE_BOUND_SESSIONS", 4)
-    _on_sigterm.fired = False
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    ctx.TERM.update(armed=True, fired=False, defer=0, pending=False)
+    signal.signal(signal.SIGTERM, ctx.on_sigterm)
     try:
         _setup_loop_tmp(first)
         return _body(first, argv[1:])
@@ -413,26 +416,7 @@ def main(engine_dir, root_dir, argv):
         exit_trap()
 
 
-class LoopTerm(BaseException):
-    """The loop's exit on a TERM (L1): a BaseException, so no `except
-    Exception` on the way out (a `|| true` port) can swallow it."""
-
-
-def _on_sigterm(signum, frame):
-    """NEW (C1 stage 4, review L1): bash ran its `trap … EXIT` on a TERM (the
-    loop never trapped TERM itself; a TERM'd bash runs the EXIT trap and
-    exits 128+15). The Python loop raises its exit with 143 so `exit_trap()`
-    runs — the carried/synthesized completion record dropped, the watchdog
-    and completion-guard children killed and reaped, `.loop-env` and the
-    loop's tmp dir removed. A second TERM while that runs is ignored (the
-    trap finishes). The forked children reset TERM to the default."""
-    if _on_sigterm.fired:
-        return
-    _on_sigterm.fired = True
-    raise LoopTerm()
-
-
-_on_sigterm.fired = False
+LoopTerm = ctx.LoopTerm     # C1 stage 4 (L1): the TERM machinery lives in ctx (on_sigterm, git's deferral)
 
 
 _LEARNINGS_MARKER_LINE = re.compile(r"^[ \t\n\r\f\v]*<!--[ \t\n\r\f\v]*phasekit:[ \t\n\r\f\v]*learnings[ \t\n\r\f\v]+priority-ordered[ \t\n\r\f\v]*-->[ \t\n\r\f\v]*$")

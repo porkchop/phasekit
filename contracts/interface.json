@@ -486,7 +486,7 @@
       "name": "PHASEKIT_LAND_TIMEOUT_SECONDS",
       "kind": "consumed",
       "read_by": ["scripts/run-until-done.sh"],
-      "default": "3600 — the in-turn `phasekit land` client's wait; `phasekit land --in-runner` does not read it (its docker bound is --timeout, default 1800 s)",
+      "default": "3600",
       "container_forwarded": false,
       "semantics": "C1 (design 4.3). How long a model's `phasekit land` waits for the loop to serve its request (whole seconds; a non-number is the default 3600), read by the client (phasekit_core/cli.py). Two verbs, two defaults: this wait (3600 s) and `phasekit land --in-runner`'s own docker bound (its --timeout, default 1800 s; phasekit_core/runner.py LAND_TIMEOUT_DEFAULT, loaded by scripts/enrich-project.py), which runs the loop's landing in the runner image and never reads this variable."
     },

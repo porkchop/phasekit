@@ -391,6 +391,10 @@ def land_client(args):
             rm_f(req)
             err("phasekit land: the loop stopped serving before it took the request — end your turn with your verdict.")
             return 2
+        if not os.path.exists(req) and not os.path.exists(resp) and _serving_nonce(d) != nonce:
+            # session 6 (T4): a newer turn swept this request — no one will answer it
+            err("phasekit land: this request belonged to a turn that has ended (a newer turn cleared it) — nothing will answer it; end your turn with your verdict.")
+            return 2
         time.sleep(0.2)
     rm_f(req)
     err("phasekit land: no answer from the loop in %ds — end your turn with your verdict; the landing runs the gate itself." % limit)
@@ -509,8 +513,12 @@ def _serve_one(args):
         os.close(fd)
         try:
             out("phasekit land: the loop runs the project gate over this tree, as its landing will.")
+            S.LAND_MOVED = None
             rc = phasekit_verify(args, invoker="land")
-            if rc == 0:
+            if rc == 0 and S.LAND_MOVED:
+                # session 6 (T1): one message — the gate just said this verdict is not reused
+                out("phasekit land: GREEN, not reused — the tree changed while the gate ran, so the landing runs its own gate. Stop editing, then call `phasekit land` again (or end your turn with your verdict).")
+            elif rc == 0:
                 out("phasekit land: GREEN — end your turn with your verdict now and change nothing; the landing reuses this verdict for this exact tree.")
             elif rc == 1:
                 err("phasekit land: RED — fix what the output above names, then call `phasekit land` again (each red spends a breaker attempt, as the landing's own gate would).")

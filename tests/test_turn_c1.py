@@ -227,6 +227,9 @@ class ReviewTurnFixes(LoopHarness):
         land = self._land_out()
         self.assertIn("rc=0", land, land + out)
         self.assertIn("the tree changed while the gate ran", land)
+        # session 6: one consistent message — the GREEN line never claims the reuse gate.py just denied
+        self.assertIn("phasekit land: GREEN, not reused", land)
+        self.assertNotIn("the landing reuses this verdict", land)
         self.assertIn("new-module.txt", Path(self.stub_dir, "after-ls").read_text(), "not deleted mid-turn")
         self.assertIn("edit while the gate runs", Path(self.stub_dir, "notes-after").read_text(), "not reverted")
         self.assertNotIn("WROTE TO THE TREE", land + out)
@@ -308,6 +311,31 @@ print(json.dumps({"green": green, "last_gate_red": S.LAST_GATE_RED, "pending": s
         r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
         self.assertIn("rc=3", self._land_out(), r.stdout + r.stderr)
         self.assertIn("already in progress", self._land_out())
+
+    # T4, session 6 — a client whose request a newer turn swept gives up at once
+    def test_a_swept_request_gives_up_at_once(self):
+        import time as _t
+        d = Path(self.tmp, "land")
+        d.mkdir()
+        (d / "serving").write_text("1 old.nonce\n")
+        root = str(Path(__file__).resolve().parent.parent)
+        drv = ("import sys; sys.path.insert(0, %r); from phasekit_core import cli; sys.exit(cli.land_client([]))" % root)
+        env = dict(os.environ, PHASEKIT_LAND_DIR=str(d), PHASEKIT_LAND_TIMEOUT_SECONDS="60")
+        p = subprocess.Popen([sys.executable, "-c", drv], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        for _ in range(100):
+            reqs = list(d.glob("req-*.json"))
+            if reqs:
+                break
+            _t.sleep(0.05)
+        self.assertTrue(reqs, "the client wrote its request")
+        start = _t.time()
+        (d / "serving").write_text("2 new.nonce\n")        # a newer turn: serving under a new nonce …
+        reqs[0].unlink()                                    # … and its sweep took the old request
+        out, errtext = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 2, errtext)
+        self.assertLess(_t.time() - start, 5, "gives up at once, not after the 60 s timeout")
+        self.assertIn("belonged to a turn that has ended", errtext)
 
     # T5 — the breaker counts, but the block is the loop's, at turn end
     def test_a_spent_breaker_blocks_at_turn_end_never_mid_turn(self):

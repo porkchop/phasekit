@@ -54,6 +54,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -2950,3 +2951,45 @@ class ReviewLandingFixes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("WARN", r.stderr)
         self.assertEqual(art.read_text(), '{"phase": "p", "deferrals": false}\n')
+
+
+class ReviewSession6Term(unittest.TestCase):
+    """C1 stage 4, session 6 (the second review's L1 collateral): a TERM during
+    the exit trap never raises out of main(); a TERM while a git child runs
+    waits for it (bash let its foreground child finish) and is raised after."""
+
+    def _run(self, body):
+        d = Path(tempfile.mkdtemp(prefix="pk-term6-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        root = str(Path(__file__).resolve().parent.parent)
+        drv = ("import os, signal, subprocess, sys\nsys.path.insert(0, %r)\nD = %r\n" % (root, str(d))) + body
+        return subprocess.run([sys.executable, "-c", drv], cwd=d, capture_output=True, text=True, timeout=60), d
+
+    def test_a_term_during_the_exit_trap_never_raises_out_of_main(self):
+        r, _ = self._run(
+            "from phasekit_core import loop, turn\n"
+            "loop._body = lambda first, rest: 0\n"
+            "orig = turn.completion_guard_stop\n"
+            "def stop():\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    orig()\n"
+            "turn.completion_guard_stop = stop\n"
+            "rc = loop.main(sys.path[0], D, [])\n"
+            "print('rc=%d' % rc)\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rc=0", r.stdout)
+
+    def test_a_term_while_git_runs_lets_git_finish_then_exits(self):
+        r, d = self._run(
+            "from phasekit_core import ctx\n"
+            "ctx.TERM.update(armed=True, fired=False, defer=0, pending=False)\n"
+            "signal.signal(signal.SIGTERM, ctx.on_sigterm)\n"
+            "subprocess.Popen(['bash', '-c', 'sleep 0.3; kill -TERM %d' % os.getpid()])\n"
+            "try:\n"
+            "    ctx.git('-c', 'alias.slow=!sleep 1.5; touch git-finished', 'slow', cwd=D)\n"
+            "    print('no-term')\n"
+            "except ctx.LoopTerm:\n"
+            "    print('term-after-git', os.path.exists(os.path.join(D, 'git-finished')))\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("term-after-git True", r.stdout)

@@ -45,7 +45,8 @@ class _State:
         self.MEMO_LOOP_MISSES = 0
         self.MEMO_LAND_HITS = 0         # C1 stage 4 (review T6): served `phasekit land` gates, tallied apart
         self.MEMO_LAND_MISSES = 0
-        self.LAND_BREAKER = None        # C1 stage 4 (T5): the served gate's spent breaker, blocked at turn end
+        self.LAND_BREAKER = None
+        self.LAND_MOVED = None          # session 6: the paths that moved during the last served gate        # C1 stage 4 (T5): the served gate's spent breaker, blocked at turn end
         self.VERIFY_SECONDS_ACC = 0
         self.DEADLINE_SPAN = 0
         self.DEADLINE_LEAD = 0
@@ -141,17 +142,52 @@ def now_s():
     return int(time.time())
 
 
+# --- SIGTERM (C1 stage 4, review L1; session 6) ------------------------------------
+class LoopTerm(BaseException):
+    """The loop's exit on a TERM: a BaseException, so no `except Exception`
+    on the way out (a `|| true` port) can swallow it; loop.main returns 143."""
+
+
+TERM = {"armed": False, "fired": False, "defer": 0, "pending": False}
+
+
+def on_sigterm(signum, frame):
+    """bash ran its `trap … EXIT` on a TERM (it never trapped TERM itself; a
+    TERM'd bash runs the EXIT trap and exits 128+15). The loop raises
+    LoopTerm so `exit_trap()` runs. Session 6: once fired — or once the exit
+    trap has begun (it sets `fired`) — a TERM is ignored; while a git child
+    runs (`git()`), it is recorded and raised when the child has returned,
+    never killing git mid-write (bash let its foreground child finish)."""
+    if not TERM["armed"] or TERM["fired"]:
+        return
+    if TERM["defer"]:
+        TERM["pending"] = True
+        return
+    TERM["fired"] = True
+    raise LoopTerm()
+
+
 # --- git -----------------------------------------------------------------------
 def git(*args, env=None, stdin=None, cwd=None, binary=False):
     """Run git; returns CompletedProcess (stdout/stderr text with
-    surrogateescape, or bytes when binary)."""
+    surrogateescape, or bytes when binary). A TERM while git runs waits for
+    it (session 6, see on_sigterm)."""
     flush()
     kw = dict(capture_output=True, env=env, cwd=cwd)
     if stdin is not None:
         kw["input"] = stdin
     if not binary:
         kw.update(text=True, errors="surrogateescape")
-    return subprocess.run(["git", *args], **kw)
+    TERM["defer"] += 1
+    try:
+        r = subprocess.run(["git", *args], **kw)
+    finally:
+        TERM["defer"] -= 1
+    if not TERM["defer"] and TERM["pending"] and not TERM["fired"]:
+        TERM["pending"] = False
+        TERM["fired"] = True
+        raise LoopTerm()
+    return r
 
 
 def git_ok(*args, **kw):
