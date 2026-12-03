@@ -24,6 +24,11 @@ This module holds it to three facts:
    case-pattern and ${…} parens that unbalanced the old cwd stack): each the
    bash guard allowed, each now refused.
 
+4. REVIEW_GUARD (C1 stage 4) — the fresh-context review's guard bypasses
+   G1-G5 (brace expansion, trap actions, unstripped wrappers, .git writes by
+   other tools, `cd $OLDPWD`), each refused under the loop with its cause
+   named, and their neighbours that stay allowed. No old answer changed.
+
 Plus fail-closed: with no shfmt the loop refuses EVERY command (the cause
 named) and an interactive session falls back to the destructive regex — this
 runs without shfmt. The corpus classes need shfmt and SKIP without it
@@ -532,6 +537,123 @@ ROW_1300 = [
      ("destructive", "rm -r .git (this repository's .git)")),
 ]
 
+# C1 stage 4: the fresh-context review's guard findings (foundry-meta
+# reviews/PROGRAMME-2026-11-08-audit.md 2026-12-03 10:05Z, G1-G5; design §5.2).
+# Each the bash guard ALLOWED (the reviewer ran 395cd98: same answers), each
+# now refused under the loop — plus the neighbours that must stay allowed.
+# (command, under the loop, None = allowed | (kind, fragment of the line))
+REVIEW_GUARD = [
+    # G1 — an unquoted brace sequence in a command word or a protected argument is not a literal
+    ("{git,commit,-m,x}", True, ("unjudged", "the command word holds a brace expansion")),
+    ("{git,reset,--hard}", True, ("unjudged", "the command word holds a brace expansion")),
+    ("{git,push}", True, ("unjudged", "the command word holds a brace expansion")),
+    ("g{i,}t push", True, ("unjudged", "the command word holds a brace expansion")),
+    ("{rm,-rf,.git}", True, ("destructive", "rm -r .git (this repository's .git)")),
+    ("git {push,}", True, ("unjudged", "the git subcommand holds a brace expansion")),
+    ("git {co,mm}it", True, ("unjudged", "the git subcommand holds a brace expansion")),
+    ("git -C {sub,.} add -A", True, ("unjudged", "holds a brace expansion")),       # runs `git -C sub . add -A`
+    ("rm -rf {.git,build}", True, ("destructive", "rm -r .git (this repository's .git)")),
+    ("rm -rf build/{a,b}", True, ("unjudged", "an rm target holds a brace expansion")),
+    #    in every session, a brace that expands to a destructive command is named as one
+    ("{rm,-rf,.git}", False, ("destructive", "rm -r .git (this repository's .git)")),
+    ("{git,reset,--hard}", False, ("destructive", "git reset --hard")),
+    ("git push {--force,origin}", False, ("destructive", "git push --force")),
+    #    quoted or escaped braces are text; a brace outside a command word or protected argument is allowed
+    ("git commit -m '{a,b}'", True, ("loop", "`git commit`")),
+    ("echo '{a,b}'", True, None),
+    ('echo "{a,b}"', True, None),
+    ("echo \\{a,b\\}", True, None),
+    ("echo {1..3}", True, None),
+    ("mkdir -p src/{a,b}", True, None),
+    ("cp notes{,.bak}", True, None),
+    ("rm -f {a,b}.tmp", True, None),
+    ("find . -name x -exec echo {} +", True, None),
+    ("{git,commit,-m,x}", False, None),
+    ("git {push,}", False, None),
+    # G2 — trap's action string is a body
+    ("trap 'git commit -m x' EXIT", True, ("loop", "`git commit`")),
+    ('trap "git push" EXIT; true', True, ("loop", "`git push`")),
+    ("trap -- 'git add -A' INT TERM", True, ("loop", "`git add`")),
+    ("trap 'git push --force' EXIT", False, ("destructive", "git push --force")),
+    ('trap "$X" EXIT', True, ("unjudged", "a trap action is not a literal")),
+    ("trap 'echo bye' EXIT", True, None),
+    ("trap - EXIT", True, None),
+    ("trap '' INT", True, None),
+    ("trap -p", True, None),
+    # G3 — wrappers whose argv (or remote command) is judged
+    ("unshare -r git commit -m x", True, ("loop", "`git commit`")),
+    ("unshare git commit -m x", True, ("loop", "`git commit`")),
+    ("unshare -rm git push", True, ("loop", "`git push`")),
+    ("exec -a foo git push", True, ("loop", "`git push`")),
+    ("watch git commit -am x", True, ("loop", "`git commit`")),
+    ("watch -n 5 'git push'", True, ("loop", "`git push`")),
+    ("watch -x git push", True, ("loop", "`git push`")),
+    ("chroot / git commit -m x", True, ("loop", "`git commit`")),
+    ("doas git push", True, ("loop", "`git push`")),
+    ("doas -u root git commit -m x", True, ("loop", "`git commit`")),
+    ("run0 git push", True, ("loop", "`git push`")),
+    ("systemd-run --user git commit -m x", True, ("loop", "`git commit`")),
+    ("parallel git commit ::: a", True, ("loop", "`git commit`")),
+    ("parallel -j 2 'git push' ::: a b", True, ("loop", "`git push`")),
+    ("parallel ::: 'git push'", True, ("loop", "`git push`")),
+    ("busybox sh -c 'git push'", True, ("loop", "`git push`")),
+    ("toybox bash -c 'git commit -m x'", True, ("loop", "`git commit`")),
+    ("busybox ash -c 'git push'", True, ("loop", "`git push`")),
+    ("ssh localhost git push", True, ("loop", "`git push`")),
+    ("ssh -p 2222 -o StrictHostKeyChecking=no host git commit -m x", True, ("loop", "`git commit`")),
+    ("ssh host 'git reset --hard'", False, ("destructive", "git reset --hard")),
+    ("busybox rm -rf .git", False, ("destructive", "rm -r .git (this repository's .git)")),
+    ("ssh host", True, None),
+    ("ssh -p 22 host", True, None),
+    ("ssh host git status", True, None),
+    ("ssh host bash <<EOF\ngit commit -m x\nEOF", True, None),
+    ("watch -n 5 ls", True, None),
+    ("parallel gzip ::: a b", True, None),
+    ("exec -a foo ls", True, None),
+    ("unshare -r ls", True, None),
+    # G4 — a write into this repository's .git by a tool that is not git
+    ("echo x > .git/refs/heads/master", True, ("loop", "`> .git/refs/heads/master`")),
+    ("echo abc > .git/HEAD", True, ("loop", "`> .git/HEAD`")),
+    ("printf x >> .git/index", True, ("loop", "`>> .git/index`")),
+    ("echo x >| .git/HEAD", True, ("loop", "`>| .git/HEAD`")),
+    ("cat <> .git/index", True, ("loop", "`<> .git/index`")),
+    ("echo x &> .git/HEAD", True, ("loop", "`&> .git/HEAD`")),
+    ("{ echo x; } > .git/HEAD", True, ("loop", "`> .git/HEAD`")),
+    ("(echo x) >> .git/config", True, ("loop", "`>> .git/config`")),
+    ("cd sub && echo x > ../.git/HEAD", True, ("loop", "`> ../.git/HEAD`")),
+    ("echo x > {proj}/.git/HEAD", True, ("loop", "/.git/HEAD`")),
+    ("tee .git/HEAD <<< ref", True, ("loop", "`tee … .git/HEAD`")),
+    ("cp /tmp/x .git/HEAD", True, ("loop", "`cp … .git/HEAD`")),
+    ("cp -t .git/refs/heads x", True, ("loop", "`cp … .git/refs/heads`")),
+    ("mv .git .git-old", True, ("loop", "`mv … .git`")),
+    ("dd if=/dev/zero of=.git/index", True, ("loop", "`dd … .git/index`")),
+    ("sed -i 's/a/b/' .git/config", True, ("loop", "`sed … .git/config`")),
+    ("sed -i.bak -e s/a/b/ .git/config", True, ("loop", "`sed … .git/config`")),
+    ("truncate -s0 .git/index", True, ("loop", "`truncate … .git/index`")),
+    ("chmod -R 000 .git", True, ("loop", "`chmod … .git`")),
+    ("chown -R nobody .git/objects", True, ("loop", "`chown … .git/objects`")),
+    ("ln -sf /tmp/x .git/HEAD", True, ("loop", "`ln … .git/HEAD`")),
+    ("install -m 644 x .git/hooks/pre-commit", True, ("loop", "`install … .git/hooks/pre-commit`")),
+    ("rsync -a /tmp/x/ .git/", True, ("loop", "`rsync … .git/`")),
+    ("cat .git/HEAD", True, None),
+    ("ls .git", True, None),
+    ("cp .git/HEAD /tmp/x", True, None),
+    ("tee /tmp/x < .git/HEAD", True, None),
+    ("touch .git/x", True, None),
+    ("sed -n 1p .git/config", True, None),
+    ("echo x > notes.md", True, None),
+    ("echo x > {other}/.git/HEAD", True, None),
+    ("echo abc > .git/HEAD", False, None),
+    ("chmod -R 000 .git", False, None),
+    # G5 — `cd $OLDPWD` is `cd -`
+    ("cd sub; cd $OLDPWD; rm -rf .git", True, ("destructive", "rm -r .git (this repository's .git)")),
+    ('cd sub; cd "$OLDPWD"; rm -rf .git', False, ("destructive", "rm -r .git (this repository's .git)")),
+    ("cd sub; cd ${OLDPWD}; git commit -m x", True, ("loop", "`git commit`")),
+    ("cd {other}; cd $OLDPWD; git commit -m x", True, ("loop", "`git commit`")),
+    ("cd sub; cd $OLDPWD; git -C {other} commit -m x", True, None),
+    ("cd {proj}; cd {other}; cd $OLDPWD; cd {other}; git commit -m x", True, None),
+]
+
 
 def _nest8():
     import shlex
@@ -630,6 +752,40 @@ class Row1300(_Fixture):
                         'cd "$(git rev-parse --show-toplevel)" && git status', "git diff $(git merge-base A B)"):
             with self.subTest(command=command):
                 self.assertEqual(self.judge(command, True), ("allow", None))
+
+
+class ReviewGuard(_Fixture):
+    """C1 stage 4 (review G1-G5): the bypasses the review found, refused with
+    the cause named; their ordinary neighbours still allowed."""
+
+    def test_every_review_probe(self):
+        refused = allowed = 0
+        for command, loop, want in REVIEW_GUARD:
+            with self.subTest(command=command, loop=loop):
+                verdict, line = self.judge(command, loop)
+                if want is None:
+                    self.assertEqual((verdict, line), ("allow", None))
+                    allowed += 1
+                    continue
+                kind, fragment = want
+                self.assertEqual(verdict, "deny", command)
+                self.assertIn(self.fill(fragment), line)
+                if kind == "unjudged":
+                    self.assertIn(UNJUDGED, line)
+                elif kind == "destructive":
+                    self.assertTrue(line.startswith("Blocked dangerous command pattern: "), line)
+                else:
+                    self.assertIn("writes this repository's history, refs or index", line)
+                refused += 1
+        self.assertEqual((refused, allowed), (REVIEW_REFUSED, REVIEW_ALLOWED))
+
+    def test_the_old_corpus_did_not_move(self):
+        """No old answer changed: BashCorpus asserts all 411 byte for byte."""
+        self.assertEqual(len(BASH_CORPUS), 411)
+
+
+REVIEW_REFUSED = sum(1 for _c, _l, w in REVIEW_GUARD if w is not None)
+REVIEW_ALLOWED = sum(1 for _c, _l, w in REVIEW_GUARD if w is None)
 
 
 class FailClosed(_Fixture):

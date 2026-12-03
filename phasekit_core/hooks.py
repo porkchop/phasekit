@@ -149,12 +149,16 @@ def parse(text):
 
 class W(str):
     """A word as the shell passes it (quotes removed), and whether it is a
-    plain literal: Lit / '…' / $'…' / "…" holding only literal text."""
+    plain literal: Lit / '…' / $'…' / "…" holding only literal text.
+    NEW (C1 stage 4, review G1): `brace` — the word holds an unquoted brace
+    expansion ({a,b} / {a..b}); such a word is never a plain literal."""
     lit = True
+    brace = False
 
-    def __new__(cls, text, lit=True):
+    def __new__(cls, text, lit=True, brace=False):
         s = str.__new__(cls, text)
         s.lit = lit
+        s.brace = brace
         return s
 
 
@@ -191,30 +195,164 @@ def _ansi_c(text):
         return text
 
 
-def word(node, data):
+# NEW (C1 stage 4, review G1): brace expansion. mvdan/sh leaves `{git,push}`
+# one Lit (bash expands it at run time, before every other expansion), so the
+# word the old lexer and the first parse saw was not the argv that runs. A
+# word holding an unquoted brace sequence is NOT a plain literal; when every
+# part of it is literal text the guard also expands it as bash does and judges
+# the argv that runs (so a destructive one is named in every session).
+BRACE_SEQ = re.compile(r"^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$|^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$")
+BRACE_LIMIT = 256       # alternatives one word may expand to before the guard stops expanding
+
+
+class TooMany(Exception):
+    pass
+
+
+def _find_brace(chunks):
+    """(open, close, kind) of the first brace expression bash would expand in
+    `chunks` — a list of (text, active): an active chunk is one unquoted,
+    unescaped character — or None."""
+    n = len(chunks)
+    for i in range(n):
+        if chunks[i] != ("{", True) or (i and chunks[i - 1] == ("$", True)):
+            continue
+        depth, j, comma = 0, i + 1, False
+        while j < n:
+            c = chunks[j]
+            if c == ("{", True):
+                depth += 1
+            elif c == ("}", True):
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == (",", True) and depth == 0:
+                comma = True
+            j += 1
+        if j >= n:
+            continue
+        if comma:
+            return i, j, "comma"
+        body = chunks[i + 1:j]
+        if body and all(a for _, a in body) and BRACE_SEQ.match("".join(t for t, _ in body)):
+            return i, j, "seq"
+    return None
+
+
+def _brace_seq(text):
+    m = BRACE_SEQ.match(text)
+    if m.group(1) is not None:
+        a, b, step = int(m.group(1)), int(m.group(2)), abs(int(m.group(3) or 1)) or 1
+        width = max(len(m.group(1)), len(m.group(2))) if re.match(r"^-?0\d", m.group(1)) or \
+            re.match(r"^-?0\d", m.group(2)) else 0
+        vals = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
+        if len(vals) > BRACE_LIMIT:
+            raise TooMany()
+        return [("%0*d" % (width, v)) if width else str(v) for v in vals]
+    a, b, step = ord(m.group(4)), ord(m.group(5)), abs(int(m.group(6) or 1)) or 1
+    vals = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
+    return [chr(v) for v in vals]
+
+
+def _brace_expand(chunks):
+    """bash's brace expansion over `chunks` (the alternatives, left to right,
+    each a chunk list); TooMany past BRACE_LIMIT."""
+    found = _find_brace(chunks)
+    if not found:
+        return [chunks]
+    i, j, kind = found
+    pre, body, post = chunks[:i], chunks[i + 1:j], chunks[j + 1:]
+    if kind == "seq":
+        alts = [[(c, False) for c in v] for v in _brace_seq("".join(t for t, _ in body))]
+    else:
+        alts, cur, depth = [], [], 0
+        for c in body:
+            if c == ("{", True):
+                depth += 1
+            elif c == ("}", True):
+                depth -= 1
+            if c == (",", True) and depth == 0:
+                alts.append(cur); cur = []
+            else:
+                cur.append(c)
+        alts.append(cur)
+    out = []
+    tails = _brace_expand(post)
+    for a in alts:
+        for x in _brace_expand(a):
+            for y in tails:
+                out.append(pre + x + y)
+                if len(out) > BRACE_LIMIT:
+                    raise TooMany()
+    return out
+
+
+def word(node, data, braces=True):
     """A Word node as the shell passes it, with W.lit. An expansion keeps its
-    source text ($X, ${…}, $(…), `…`), as the old lexer did."""
+    source text ($X, ${…}, $(…), `…`), as the old lexer did. With `braces`
+    (C1 stage 4, G1) an unquoted brace sequence makes the word non-literal
+    and, when every part is literal text, W.alts holds bash's expansion of
+    it (the words that run; an unquoted empty one dropped, as bash drops it)."""
     if node is None:
         return W("", True)
-    parts, lit = [], True
+    parts, lit, chunks = [], True, []
     for p in node.get("Parts") or []:
         t = p.get("Type")
         if t == "Lit":
-            parts.append(_unescape(p.get("Value", "")))
+            raw = p.get("Value", "")
+            parts.append(_unescape(raw))
+            k = 0
+            while k < len(raw):
+                if raw[k] == "\\" and k + 1 < len(raw):
+                    if raw[k + 1] != "\n":
+                        chunks.append((raw[k + 1], False))
+                    k += 2
+                    continue
+                chunks.append((raw[k], True))
+                k += 1
         elif t == "SglQuoted":
             v = p.get("Value", "")
-            parts.append(_ansi_c(v) if p.get("Dollar") else v)
+            v = _ansi_c(v) if p.get("Dollar") else v
+            parts.append(v)
+            chunks.extend((c, False) for c in v)
         elif t == "DblQuoted":
             for q in p.get("Parts") or []:
                 if q.get("Type") == "Lit":
-                    parts.append(_unescape(q.get("Value", ""), dq=True))
+                    v = _unescape(q.get("Value", ""), dq=True)
+                    chunks.extend((c, False) for c in v)
                 else:
-                    parts.append(_src(q, data))
+                    v = _src(q, data)
+                    chunks.append((v, None))
                     lit = False
+                parts.append(v)
         else:
-            parts.append(_src(p, data))
+            v = _src(p, data)
+            parts.append(v)
+            chunks.append((v, None))
             lit = False
-    return W("".join(parts), lit)
+    w = W("".join(parts), lit)
+    if braces and _find_brace(chunks):
+        w = W(w, False, True)
+        w.alts = None
+        if lit:
+            try:
+                w.alts = ["".join(t for t, _ in x) for x in _brace_expand(chunks)]
+            except (TooMany, RecursionError):
+                w.alts = None
+    return w
+
+
+def expand_braces(words):
+    """The argv bash runs for `words` (G1): a brace word with an expansion is
+    replaced by its alternatives, each non-literal and marked `brace`."""
+    out = []
+    for w in words:
+        alts = getattr(w, "alts", None) if getattr(w, "brace", False) else None
+        if alts is None:
+            out.append(w)
+        else:
+            out.extend(W(a, False, True) for a in alts if a != "")
+    return out
 
 
 def assign_word(a, data):
@@ -223,7 +361,7 @@ def assign_word(a, data):
     if a.get("Naked"):
         return W(name, True)
     if a.get("Value") is not None:
-        v = word(a["Value"], data)
+        v = word(a["Value"], data, braces=False)      # an assignment's value is not brace-expanded
         return W(name + ("+=" if a.get("Append") else "=") + v, v.lit)
     return W(_src(a, data), False)
 
@@ -346,8 +484,52 @@ def unwrap(words, env):
                 else:
                     break
             words = words[j:]; continue
-        if b in ("command", "builtin", "exec", "nohup", "setsid", "chronic", "unbuffer"):
+        if b in ("command", "builtin", "nohup", "setsid", "chronic", "unbuffer", "busybox", "toybox"):
             words = words[skip_opts(words, 1):]; continue
+        # NEW (C1 stage 4, review G3): wrappers the bash guard did not strip.
+        if b == "exec":     # `exec -a NAME cmd`: NAME is argv[0], the NEXT word runs
+            words = words[skip_opts(words, 1, ("-a",)):]; continue
+        if b == "unshare":
+            j = 1
+            while j < len(words) and words[j].startswith("-") and words[j] != "-":
+                a = words[j]
+                if a in ("-w", "--wd") and j + 1 < len(words):
+                    env["__CWD__"] = words[j + 1]
+                elif a.startswith("--wd="):
+                    env["__CWD__"] = a.split("=", 1)[1]
+                elif a in ("-R", "--root") or a.startswith("--root="):
+                    env["__NOCWD__"] = "1"
+                j += 2 if a in UNSHARE_OPT_ARG else 1
+            words = words[j:]; continue
+        if b in ("doas", "run0"):
+            words = words[skip_opts(words, 1, RUN0_OPT_ARG):]; continue
+        if b == "systemd-run":      # runs in / unless told otherwise: the cwd is not this one
+            env["__NOCWD__"] = "1"
+            words = words[skip_opts(words, 1, SYSTEMD_RUN_OPT_ARG):]; continue
+        if b == "chroot":           # chdir("/") inside the new root: the cwd is unknown
+            env["__NOCWD__"] = "1"
+            words = words[skip_opts(words, 1, ("--userspec", "--groups")) + 1:]; continue
+        if b == "watch":            # `watch CMD…` runs `sh -c "CMD …"`; with -x/--exec, the argv
+            j = skip_opts(words, 1, ("-n", "--interval", "-q", "--equexit"))
+            if any(a in ("-x", "--exec") or (a[:1] == "-" and a[1:2] != "-" and "x" in a[1:])
+                   for a in words[1:j]):
+                words = words[j:]; continue
+            return _as_body(words[j:]) if j < len(words) else []
+        if b == "parallel":         # the command words up to `:::` run through a shell, once per input
+            j = skip_opts(words, 1, PARALLEL_OPT_ARG)
+            k = j
+            while k < len(words) and words[k] not in PARALLEL_SEPS:
+                k += 1
+            if k > j:
+                return _as_body(words[j:k])
+            inputs = [w for w in words[k:] if w not in PARALLEL_SEPS]
+            return _as_body(inputs, "\n") if inputs else []
+        if b == "ssh":              # the words after the host are the remote shell's command line
+            j = skip_opts(words, 1, SSH_OPT_ARG)
+            if j + 1 >= len(words):
+                return []           # a bare `ssh host`: nothing runs here to judge
+            env["__NOCWD__"] = "1"
+            return _as_body(words[j + 1:])
         if b in ("nice", "ionice", "stdbuf", "time"):
             words = words[skip_opts(words, 1, ("-n", "-c", "-p", "-i", "-o", "-e", "-f")):]; continue
         if b == "timeout":
@@ -363,6 +545,30 @@ def unwrap(words, env):
 
 
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+# NEW (C1 stage 4, review G3): the wrappers' options that take an argument.
+UNSHARE_OPT_ARG = ("-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "--map-user",
+                   "--map-group", "--map-users", "--map-groups", "--propagation", "--setgroups")
+RUN0_OPT_ARG = ("-u", "-C", "--user", "-g", "--group", "-D", "--chdir", "--setenv", "--unit", "--property",
+                "--description", "--slice", "--nice", "--machine", "--background")
+SYSTEMD_RUN_OPT_ARG = ("-u", "--unit", "-p", "--property", "--description", "--slice", "-E", "--setenv",
+                       "--uid", "--gid", "--nice", "-M", "--machine", "-H", "--host", "--working-directory",
+                       "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-unit-inactive",
+                       "--on-calendar", "--on-timezone-change", "--on-clock-change", "--timer-property",
+                       "--path-property", "--socket-property", "--service-type", "--expand-environment")
+PARALLEL_OPT_ARG = ("-j", "--jobs", "-P", "--max-procs", "-S", "--sshlogin", "-I", "-n", "-N", "-L", "--colsep",
+                    "-C", "-d", "--delimiter", "-a", "--arg-file", "--joblog", "--results", "--tmpdir",
+                    "--workdir", "--wd", "-E", "--timeout", "--delay", "--retries", "--load", "--halt")
+PARALLEL_SEPS = (":::", "::::", ":::+", "::::+")
+SSH_OPT_ARG = ("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q",
+               "-R", "-S", "-W", "-w", "-B")
+
+
+def _as_body(words, sep=" "):
+    """A wrapper that hands its words to a shell (`watch`, `parallel`, `ssh
+    host …`) runs them as `sh -c "<the words joined>"` — so the guard parses
+    them as a body, like `bash -c` (C1 stage 4, G3)."""
+    return [W("sh"), W("-c"), W(sep.join(words), all(getattr(w, "lit", True) for w in words))]
 
 GIT_OPT_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix",
                     "--config-env", "--list-cmds"}
@@ -570,8 +776,10 @@ class State:
         self.new_repos = set(new_repos or ())
         self.aliases = dict(aliases or {})
 
-    def child(self, cwd=None):
-        return State(self.cwd if cwd is None else cwd, self.new_repos, self.aliases)
+    def child(self, cwd=None, unknown=False):
+        """A subshell's state; `unknown` (C1 stage 4, G3): its cwd is not one
+        the walk can name (chroot, systemd-run, ssh's remote shell)."""
+        return State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases)
 
     def save(self):
         return (self.cwd, self.oldpwd, list(self.dirs))
@@ -584,6 +792,14 @@ def _nonlit(words):
     return [w for w in words if not getattr(w, "lit", True)]
 
 
+def _brace_why(w, what):
+    """The refusal cause for a word that holds a brace expansion (G1), or None."""
+    if getattr(w, "brace", False):
+        return ("%s holds a brace expansion ({a,b} or {a..b}) the shell expands at run time; "
+                "the guard cannot judge what runs" % what)
+    return None
+
+
 def check_git(words, st, env, depth):
     """GUARD_PY check_git (647-749). C1 (row 1300), under the loop: a
     subcommand word, a `-c` value, or an argument of a subcommand that can
@@ -593,6 +809,8 @@ def check_git(words, st, env, depth):
     gdir, cdir, configs, i = env.get("GIT_DIR"), st.cwd, [], 0
     if env.get("__CWD__"):
         cdir = expand(env["__CWD__"], cdir)
+    if env.get("__NOCWD__"):
+        cdir = None
     while i < len(args):
         a = args[i]
         if a in GIT_OPT_WITH_ARG and i + 1 < len(args):
@@ -601,7 +819,7 @@ def check_git(words, st, env, depth):
                 cdir = expand(v, cdir) if getattr(v, "lit", True) else None
             elif a == "-c":
                 if _G["loop"] and not getattr(v, "lit", True):
-                    raise Unjudged("a git -c value is not a literal")
+                    raise Unjudged(_brace_why(v, "a git -c value") or "a git -c value is not a literal")
                 configs.append(v)
             elif a == "--git-dir":
                 gdir = v if getattr(v, "lit", True) else "$unknown"
@@ -612,7 +830,7 @@ def check_git(words, st, env, depth):
             return
         if a.startswith("-"):
             if _G["loop"] and not getattr(a, "lit", True):
-                raise Unjudged("a git option is not a literal")
+                raise Unjudged(_brace_why(a, "a git option") or "a git option is not a literal")
             i += 1; continue
         break
     if i >= len(args):
@@ -621,7 +839,8 @@ def check_git(words, st, env, depth):
         return
     sub, rest = args[i], args[i + 1:]
     if _G["loop"] and not getattr(sub, "lit", True):
-        raise Unjudged("the git subcommand is not a literal; the guard cannot judge what runs")
+        raise Unjudged(_brace_why(sub, "the git subcommand")
+                       or "the git subcommand is not a literal; the guard cannot judge what runs")
     if depth < 4:
         alias = None
         for c in configs:
@@ -665,7 +884,8 @@ def check_git(words, st, env, depth):
         what = "subtree"
     if not what:
         if sub not in READ_ONLY_SUBS and _nonlit(rest):
-            raise Unjudged("an argument of git %s is not a literal; the guard cannot judge what it writes" % sub)
+            raise Unjudged(_brace_why(_nonlit(rest)[0], "an argument of git %s" % sub)
+                           or "an argument of git %s is not a literal; the guard cannot judge what it writes" % sub)
         return
     what = "git " + what
     proj = project()
@@ -813,6 +1033,8 @@ def check_words(words, herestrings, st, depth):
     words = unwrap(list(words), env)
     if not words:
         return
+    if env.get("__NOCWD__"):
+        st = st.child(unknown=True)
     if (os.path.basename(words[0]) in SHELLS and not any(
             w == "-c" or (w.startswith("-") and not w.startswith("--") and "c" in w[1:]) for w in words[1:])) \
             or (words[0] in (".", "source") and words[1:2] in (["/dev/stdin"], ["-"], [])):
@@ -826,12 +1048,18 @@ def check_words(words, herestrings, st, depth):
         hit = rm_destroys_repo(words, st)
         if hit:
             raise Deny("destructive", hit)
+        # NEW (C1 stage 4, G1): a recursive rm's brace-expanded target is
+        # judged above as bash expands it; under the loop it is also refused.
+        if _G["loop"] and any(getattr(w, "brace", False) for w in words[1:]) and \
+                any(w.startswith("-") and not w.startswith("--") and "r" in w[1:].lower() or w == "--recursive"
+                    for w in words[1:]):
+            raise Unjudged(_brace_why(next(w for w in words[1:] if getattr(w, "brace", False)), "an rm target"))
     if b in ("cd", "pushd", "popd"):
         prev = st.cwd
         tgt = next((w for w in words[1:] if not w.startswith("-") and not w.startswith("+")), None)
         if b == "popd":
             st.cwd = st.dirs.pop() if st.dirs else None
-        elif "-" in words[1:]:
+        elif "-" in words[1:] or tgt in ("$OLDPWD", "${OLDPWD}"):     # NEW (C1 stage 4, G5): $OLDPWD is `cd -`
             st.cwd = st.oldpwd
         elif tgt is None:
             st.cwd = os.path.expanduser("~") if b == "cd" else None
@@ -842,6 +1070,11 @@ def check_words(words, herestrings, st, depth):
         st.oldpwd = prev
         return
     lit0 = getattr(w0, "lit", True)
+    if _G["loop"] and getattr(w0, "brace", False):
+        raise Unjudged(_brace_why(w0, "the command word"))
+    if b == "trap":
+        _check_trap(words, st, depth)
+        return
     if b == "git":
         check_git(words, st, env, depth)
         if _G["loop"] and not lit0:
@@ -857,6 +1090,10 @@ def check_words(words, herestrings, st, depth):
             return
     if _G["loop"] and not lit0:
         raise Unjudged("command word is not a literal; the guard cannot judge what runs")
+    if _G["loop"] and b in GIT_DIR_WRITERS:
+        for t in GIT_DIR_WRITERS[b](words[1:]):
+            if writes_git_dir(t, st):
+                raise Deny("loop", "%s … %s" % (b, t))
     if b.startswith("git-") and len(b) > 4:
         check_git([W("git"), W(b[4:])] + list(words[1:]), st, env, depth)
         return
@@ -924,6 +1161,120 @@ def check_words(words, herestrings, st, depth):
                 check_words(words[j + 1:], [], st.child(), depth + 1)
                 return
         return
+
+
+def _check_trap(words, st, depth):
+    """NEW (C1 stage 4, review G2): `trap ACTION SIGNAL…` — the action string
+    runs later in this shell (at EXIT, on a signal), so it is parsed as a body
+    and every command in it judged, like `bash -c`. `trap -p`/`-l`, a reset
+    (`-` or a lone signal) and an ignore ('') run nothing."""
+    args = list(words[1:])
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if len(args) < 2 or args[0] in ("-", "") or args[0] in ("-p", "-l", "-P"):
+        return
+    if _G["loop"] and not getattr(args[0], "lit", True):
+        raise Unjudged("a trap action is not a literal; the guard cannot judge what runs")
+    check_text(args[0], st.child(), depth + 1)
+
+
+# NEW (C1 stage 4, review G4): writes into a repository's .git by tools that
+# are not git. Each entry gives the file arguments the tool WRITES (a read —
+# `cat .git/HEAD`, `cp .git/HEAD /tmp/x` — is never one); `touch` is harmless.
+
+def _file_args(args, with_arg=()):
+    out, j, ended = [], 0, False
+    while j < len(args):
+        a = args[j]
+        if not ended and a == "--":
+            ended = True
+        elif not ended and a.startswith("-") and a != "-":
+            j += 2 if a in with_arg else 1
+            continue
+        else:
+            out.append(a)
+        j += 1
+    return out
+
+
+def _target_dir(args, with_arg):
+    for j, a in enumerate(args):
+        if a in ("-t", "--target-directory") and j + 1 < len(args):
+            return [args[j + 1]]
+        if a.startswith("--target-directory="):
+            return [a.split("=", 1)[1]]
+        if a.startswith("-t") and len(a) > 2 and not a.startswith("--"):
+            return [a[2:]]
+    pos = _file_args(args, with_arg)
+    return pos[-1:] if len(pos) >= 2 else []
+
+
+def _sed_in_place(a):
+    if a == "--in-place" or a.startswith("--in-place="):
+        return True
+    if not a.startswith("-") or a.startswith("--"):
+        return False
+    for ch in a[1:]:
+        if ch == "i":
+            return True
+        if ch in "efl":         # the rest of the cluster is that option's argument
+            return False
+    return False
+
+
+def _sed_files(args):
+    if not any(_sed_in_place(a) for a in args):
+        return []
+    scripted = any(a in ("-e", "-f", "--expression", "--file") or a.startswith(("--expression=", "--file="))
+                   for a in args)
+    pos = _file_args(args, ("-e", "-f", "-l", "--expression", "--file", "--line-length"))
+    return pos if scripted else pos[1:]
+
+
+def _mode_files(args):
+    """chmod/chown/chgrp: the first operand is the mode/owner unless --reference names it."""
+    pos = _file_args(args)
+    return pos if any(a.startswith("--reference=") for a in args) else pos[1:]
+
+
+GIT_DIR_WRITERS = {
+    "tee": lambda a: _file_args(a, ("--output-error",)),
+    "cp": lambda a: _target_dir(a, ("-S", "--suffix")),
+    "mv": lambda a: _file_args(a, ("-S", "--suffix", "-t", "--target-directory")),
+    "ln": lambda a: _target_dir(a, ("-S", "--suffix")),
+    "install": lambda a: (_file_args(a, ("-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"))
+                          if "-d" in a or "--directory" in a else
+                          _target_dir(a, ("-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"))),
+    "rsync": lambda a: _file_args(a, ("-e", "--rsh", "--exclude", "--include", "--filter", "-f", "--files-from",
+                                      "--log-file", "--password-file", "--port", "--chmod", "-T", "--temp-dir"))[-1:],
+    "dd": lambda a: [x[3:] for x in a if x.startswith("of=")],
+    "sed": _sed_files,
+    "truncate": lambda a: _file_args(a, ("-s", "--size", "-r", "--reference")),
+    "chmod": _mode_files,
+    "chown": _mode_files,
+    "chgrp": _mode_files,
+}
+
+REDIRECT_WRITES = (">", ">>", ">|", "<>", "&>", "&>>")
+
+
+def writes_git_dir(target, st):
+    """Does writing `target` (a word, relative to the walk's cwd) write this
+    repository's .git — under its git dir, or the .git itself? A path the
+    guard cannot resolve (an expansion) is not judged; with the cwd unknown, a
+    relative path naming a `.git` component is."""
+    if not target:
+        return False
+    top, gits = protected()
+    if not top:
+        return False
+    t = expand(target, st.cwd)
+    if t is None:
+        return st.cwd is None and not os.path.isabs(target) and "$" not in target and \
+            ".git" in target.split("/")
+    rp = os.path.realpath(t)
+    dot = os.path.join(top, ".git")
+    return any(_under(rp, g) for g in gits) or os.path.normpath(t) == dot or rp == os.path.realpath(dot)
 
 
 def echoed_text(words):
@@ -1023,6 +1374,12 @@ class _Walk:
         c = s.get("Cmd")
         redirs = s.get("Redirs") or []
         self.substs(redirs, st)
+        if _G["loop"]:      # NEW (C1 stage 4, G4): a redirection that writes this repository's .git
+            for r in redirs:
+                if r.get("Op") in REDIRECT_WRITES and r.get("Word"):
+                    t = word(r["Word"], self.data, braces=False)
+                    if writes_git_dir(t, st):
+                        raise Deny("loop", "%s %s" % (r["Op"], t))
         if c is None:
             self.heredocs(s, redirs, st)
             return
@@ -1031,7 +1388,7 @@ class _Walk:
             self.substs(c.get("Assigns") or [], st)
             self.substs(c.get("Args") or [], st)
             words = [assign_word(a, self.data) for a in c.get("Assigns") or []] + \
-                    [word(a, self.data) for a in c.get("Args") or []]
+                    expand_braces([word(a, self.data) for a in c.get("Args") or []])
             here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
             if pipe_src and words and piped_script(words):
                 check_text(echoed_text(pipe_src), st.child(), self.depth + 1)
