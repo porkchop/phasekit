@@ -363,7 +363,6 @@ class PhasekitCheck(_Scratch):
 
 
 class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_gate_stays_green_and_boundary_state_names_the_offenders(self):
         repo = H.Repo(squash=False)
         self.addCleanup(repo.cleanup)
@@ -384,7 +383,6 @@ class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
         self.assertEqual(state["scaffold_reads"],
                          [{"test": "tests/test_loop_parse.py", "paths": ["scripts/run-until-done.sh"]}])
 
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_a_clean_tree_records_an_empty_list(self):
         repo = H.Repo(squash=False)
         self.addCleanup(repo.cleanup)
@@ -400,7 +398,6 @@ class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
 
 
 class ThePinnedContract(unittest.TestCase):
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_identifier_and_the_field_are_pinned(self):
         data = json.loads(MANIFEST.read_text())
         conv = {c["name"]: c for c in data["conventions"]}["declared-surface"]
@@ -413,9 +410,14 @@ class ThePinnedContract(unittest.TestCase):
         spec.loader.exec_module(mod)
         self.assertEqual(mod.ADVISORY_ID, "scaffold-reads")
         self.assertEqual(mod.RECORD_FIELD, "scaffold_reads")
-        loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        self.assertIn(".scaffold_reads = $r", loop)
-        self.assertIn("scaffold_reads: (.scaffold_reads // null)", loop, "carried across pass starts")
+        # C1: the writer is gate.scaffold_reads_advisory; journal.boundary_begin
+        # carries the field across pass starts
+        import inspect, sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import gate as core_gate, journal as core_journal
+        self.assertIn("scaffold_reads=j[\"scaffold_reads\"]", inspect.getsource(core_gate.scaffold_reads_advisory))
+        self.assertIn('"scaffold_reads": jsonio.alt(cur.get("scaffold_reads"), None)',
+                      inspect.getsource(core_journal.boundary_begin), "carried across pass starts")
 
     def test_the_rule_is_stated_everywhere_a_session_or_a_project_reads_rules(self):
         marker = "Tests read the declared surface"

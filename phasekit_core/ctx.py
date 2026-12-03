@@ -34,6 +34,8 @@ class _State:
         self.VERIFY_BUDGET_SECONDS = 60
         self.VERIFY_OVER_BUDGET_RUNS = 0
         self.VERIFY_BUDGET_ADVISED = 0
+        self.HERMETIC_ADVISED = 0
+        self.SCAFFOLD_READS_ADVISED = 0
         self.VERIFY_MAX_ATTEMPTS = 3
         self.MAX_ITERATIONS = 50
         self.VERIFY_INVOKER = "loop"

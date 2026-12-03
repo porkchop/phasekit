@@ -590,8 +590,9 @@ def run_verify_gate():
     if verify_memo_reusable():
         if status == 0 or elapsed > int(ledger.cost_value("g_" + memo_tier)):
             ledger.cost_sample("g_" + memo_tier, elapsed)
-    # C1 stage 1: hermetic_tests_advisory / scaffold_reads_advisory are not
-    # yet ported (docs/c1/STAGE1.md "Not yet ported").
+    if S.VERIFY_INVOKER != "model":
+        hermetic_tests_advisory()
+        scaffold_reads_advisory()
     if int(S.DEADLINE_SPAN or 0) > 0:
         g90 = ledger.cost_p90("g_full")
         if S.VERIFY_BUDGET_ADVISED == 0 and g90 != "" and int(g90) * 1000 > int(S.DEADLINE_SPAN) * 125:
@@ -618,3 +619,82 @@ def run_verify_gate():
         verify_memo_record_red(memo_tree, label, cmd, status, log, footprint)
     rm_f(log)
     return False
+
+
+# --- the two advisories after the gate (v0.18.0 / v0.18.3) ------------------------
+# contracts/interface.json facts.hermetic_tests declares both (grep -E text)
+HERMETIC_TEST_PATH_ERE = r"(^|/)(tests?|spec|__tests__)/|\.(test|spec)\.[A-Za-z]+$|_test\.[A-Za-z]+$|(^|/)test_[^/]*\.py$"
+HERMETIC_HISTORY_READ_ERE = ("(rev-list|git log|['\"]log['\"]).{0,120}(--grep|HEAD([^A-Za-z0-9_]|$))|git show [^ -][^ ]*:"
+                             "|['\"]show['\"],[[:space:]]*[`'\"][^`'\"]*:|git blame|['\"]blame['\"]"
+                             "|git diff [A-Za-z0-9$~^{][^ ]*|['\"]diff['\"],[[:space:]]*[`'\"][^-`'\"]")
+
+
+def _ere(text):
+    """A grep -E pattern as Python re (multiline: `$` is a line's end, `.`
+    never crosses one — grep matches line by line). The two EREs above use
+    only syntax both share, plus the POSIX class [[:space:]]."""
+    return re.compile(text.replace("[[:space:]]", "[ \\t\\n\\r\\f\\v]"), re.M)
+
+
+def hermetic_tests_advisory():
+    """hermetic_tests_advisory (5886-5912): once per session, after the gate,
+    name the tracked test files that appear to read git history (an
+    ADVISORY line on stdout; never red, never a refusal)."""
+    if S.HERMETIC_ADVISED == 1:
+        return
+    S.HERMETIC_ADVISED = 1
+    path_re, read_re = _ere(HERMETIC_TEST_PATH_ERE), _ere(HERMETIC_HISTORY_READ_ERE)
+    r = git("-C", S.ROOT_DIR, "ls-files")
+    if r.returncode != 0:
+        return
+    hits = []
+    for rel in r.stdout.split("\n"):
+        if not rel or not path_re.search(rel) or re.search(r"(^|/)node_modules/", rel):
+            continue
+        try:
+            with open(os.path.join(S.ROOT_DIR, rel), "rb") as fh:
+                text = fh.read().decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        if read_re.search(text):
+            hits.append(rel)
+    if not hits:
+        return
+    n = len(hits)
+    out("ADVISORY: %d test files appear to read git history (%s%s) — a test reads the tree and declared fixtures, never the project's history; a fact about the past is a golden file the project commits itself (a session asks `phasekit scope`). See docs/QUALITY_GATES.md \"Hermetic tests\" (a test over a scratch repository it builds itself is fine). Advisory only: the gate is unchanged."
+        % (n, ", ".join(hits[:5]), ", …" if n > 5 else ""))
+
+
+def scaffold_reads_advisory():
+    """scaffold_reads_advisory (5914-5951): once per session, after the gate,
+    `phasekit-surface.py scaffold-reads --json .` (a child python3, 60 s
+    bound, as the bash ran it); records boundary-state.json `scaffold_reads`
+    / `process_reads` (+ `_at`; null when the scan failed) and prints the
+    tool's lines. Any failure is silent. The two rules it advises on
+    (contracts/interface.json conventions): "Tests read the declared surface"
+    (scaffold_reads) and "A project's tests test the project" (process_reads)."""
+    if S.SCAFFOLD_READS_ADVISED == 1:
+        return
+    S.SCAFFOLD_READS_ADVISED = 1
+    tool = os.path.join(S.ENGINE_DIR or S.ROOT_DIR, "scripts", "phasekit-surface.py")
+    if not os.path.isfile(tool):
+        return
+    flush()
+    try:
+        r = subprocess.run(["python3", tool, "scaffold-reads", "--json", "."], cwd=S.ROOT_DIR,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                           errors="surrogateescape", timeout=60)
+        j = jsonio.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        j = None
+    if not (isinstance(j, dict) and isinstance(j.get("scaffold_reads"), list)):
+        journal.set_fields(scaffold_reads=None, scaffold_reads_at=journal.NOW,
+                           process_reads=None, process_reads_at=journal.NOW)
+        return
+    pr = j.get("process_reads")
+    journal.set_fields(scaffold_reads=j["scaffold_reads"], scaffold_reads_at=journal.NOW,
+                       process_reads=pr if isinstance(pr, list) else None, process_reads_at=journal.NOW)
+    for k in ("line", "process_line", "migration_line"):
+        line = jsonio.raw(jsonio.alt(j.get(k), ""))
+        if line:
+            out(line)

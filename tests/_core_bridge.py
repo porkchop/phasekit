@@ -242,3 +242,34 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+
+# --- the declaring text of a shim (C1 stage 3B) -------------------------------------
+# contracts/interface.json names the loop's ENTRY POINTS in `declared_in` (and
+# read_by/set_by/writers): scripts/run-until-done.sh and the hook scripts are
+# shims now, and the text that declares a convention is the package's. One
+# mapping for every test that reads a declared_in file.
+def _core_text(names=None):
+    d = REPO_ROOT / "phasekit_core"
+    files = sorted(p for p in d.glob("*.py") if names is None or p.name in names)
+    return "".join(p.read_text(encoding="utf-8") for p in files)
+
+
+SHIM_MODULES = {
+    "scripts/run-until-done.sh": ("phasekit_core.__main__", None),
+    ".claude/hooks/deny-dangerous-commands.sh": ("phasekit_core.hooks", ("hooks.py",)),
+    ".claude/hooks/wrapup-nudge.sh": ("phasekit_core.hooks", ("hooks.py",)),
+}
+
+
+def declared_text(rel):
+    """The text a `declared_in` entry stands for: a shim's own text plus its
+    module(s) (asserting the shim still names its module, so the mapping
+    cannot go stale); any other file as it is."""
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    if rel in SHIM_MODULES:
+        module, names = SHIM_MODULES[rel]
+        if module not in text:
+            raise AssertionError("%s no longer names %s" % (rel, module))
+        text += _core_text(names)
+    return text

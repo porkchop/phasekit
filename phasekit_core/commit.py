@@ -427,7 +427,8 @@ def _sepnorm(s, trim):
 
 
 def compose_commit_message(msg, f):
-    """compose_commit_message (4966-5067)."""
+    """compose_commit_message (4966-5067): the subject prefix `iteration N phase P:`
+    (contracts/interface.json conventions commit-subject-prefix)."""
     n = supervising_iteration_label()
     p = verdict_phase_id(f)
     first = msg.split("\n", 1)[0]
@@ -937,7 +938,8 @@ def _evidence_record(since, rel, n, p, base, plan, ui):
 
 
 def write_phase_evidence(f):
-    """write_phase_evidence (5312-5437)."""
+    """write_phase_evidence (5312-5437): artifacts/iterations/<N>/<phase>.json
+    (conventions phase-close-evidence)."""
     n = supervising_iteration_label()
     b = os.path.basename(f)
     if b == "phase-approval.json":

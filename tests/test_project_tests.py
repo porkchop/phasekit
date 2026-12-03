@@ -35,6 +35,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
+from _core_bridge import declared_text  # C1: a shim's declaring text is its module's
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL = REPO_ROOT / "scripts" / "phasekit-surface.py"
@@ -439,7 +440,6 @@ class TheLoopRecordsIt(unittest.TestCase):
         repo.scenario(H.APPROVE_SCENARIO)
         return repo
 
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_gate_stays_green_and_boundary_state_names_the_files(self):
         repo = self._repo({"tests/test_records.py": PROCESS_READS["tests/test_records.py"]})
         r = repo.run(env={"MAX_ITERATIONS": "1"})
@@ -452,7 +452,6 @@ class TheLoopRecordsIt(unittest.TestCase):
             "artifacts/iterations/", "artifacts/project-complete.json"]}])
         self.assertTrue(state["process_reads_at"])
 
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_a_clean_tree_records_an_empty_list(self):
         repo = self._repo({"tests/test_product.py": NOT_PROCESS_READS["tests/test_product.py"]})
         r = repo.run(env={"MAX_ITERATIONS": "1"})
@@ -460,14 +459,17 @@ class TheLoopRecordsIt(unittest.TestCase):
         state = json.loads((repo.repo / "artifacts" / "boundary-state.json").read_text())
         self.assertEqual(state.get("process_reads"), [])
 
-    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_record_is_carried_across_pass_starts(self):
-        loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        self.assertIn("process_reads: (.process_reads // null), process_reads_at: (.process_reads_at // null)", loop)
+        # C1: journal.boundary_begin carries both fields across pass starts
+        import inspect, sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import journal as core_journal
+        src = inspect.getsource(core_journal.boundary_begin)
+        self.assertIn('"process_reads": jsonio.alt(cur.get("process_reads"), None)', src)
+        self.assertIn('"process_reads_at": jsonio.alt(cur.get("process_reads_at"), None)', src)
 
 
 class TheContractAndTheRule(unittest.TestCase):
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_the_record_and_the_convention_are_declared(self):
         data = json.loads(CONTRACT.read_text())
         bs = {a["name"]: a for a in data["artifacts"]}["boundary-state.json"]
@@ -477,7 +479,7 @@ class TheContractAndTheRule(unittest.TestCase):
         self.assertEqual(conv["marker"], "A project's tests test the project")
         for rel in conv["declared_in"]:
             with self.subTest(file=rel):
-                self.assertIn(conv["marker"], (REPO_ROOT / rel).read_text())
+                self.assertIn(conv["marker"], declared_text(rel))
 
     def test_the_completion_records_keys_name_its_phase(self):
         pc = {a["name"]: a for a in json.loads(CONTRACT.read_text())["artifacts"]}["project-complete.json"]

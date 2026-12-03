@@ -37,6 +37,18 @@ The sweeps themselves are proven non-vacuous by planting a synthetic read and
 asserting the sweep sees it (the v0.8.0 aliased-import lesson: a sweep that
 silently matches nothing passes forever).
 
+C1 (the core rewrite): scripts/run-until-done.sh is a shim that exec's the
+Python package phasekit_core/, so where the manifest names the loop script
+as a reader, setter or writer, the loop's SOURCE is the shim plus the
+package (LOOP_SOURCES; phasekit_core/hooks.py is the command guard and
+nudge, named by its own entries, and is not part of the loop). The package
+is swept like any shipped script: its PHASEKIT_* names and its artifact
+references (`S.art("x")`, `os.path.join(ARTIFACTS_DIR, "x")`, "artifacts/x")
+must be declared. An entry carrying a `retired` key is declared retired: it
+need not be read any more, and no live code may read it (a retired
+artifact may still be DELETED as a pre-retirement leftover, which is what its
+`retired` text says; a retired hook entry's file must exit only 0).
+
 Run from the repo root: python3 -m unittest tests.test_interface_manifest
 """
 
@@ -52,6 +64,9 @@ import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "contracts" / "interface.json"
 LOOP = REPO_ROOT / "scripts" / "run-until-done.sh"
+LOOP_REL = "scripts/run-until-done.sh"
+PACKAGE = REPO_ROOT / "phasekit_core"
+HOOKS_MODULE = PACKAGE / "hooks.py"
 CONTAINER_SETUP = REPO_ROOT / "scripts" / "container-setup.sh"
 CHECKER = REPO_ROOT / "scripts" / "phasekit-contracts.py"
 CAPABILITIES = REPO_ROOT / "capabilities" / "project-capabilities.yaml"
@@ -61,7 +76,43 @@ ENV_NAME_RE = re.compile(r"PHASEKIT_[A-Z0-9_]+")
 # Everything under artifacts/ named by a literal path: "artifacts/<name>",
 # "$ARTIFACTS_DIR/<name>", "${ARTIFACTS_DIR}/<name>", and the hook-side
 # "$PHASEKIT_ARTIFACTS_DIR/<name>" (the suffix match covers all four).
-ARTIFACT_REF_RE = re.compile(r"ARTIFACTS_DIR\}?/([A-Za-z0-9_.-]+)|artifacts/([A-Za-z0-9_.-]+)")
+# C1: the package's forms too — S.art("<name>") and
+# os.path.join(...ARTIFACTS_DIR, "<name>").
+ARTIFACT_REF_RE = re.compile(r"ARTIFACTS_DIR\}?/([A-Za-z0-9_.-]+)|artifacts/([A-Za-z0-9_.-]+)"
+                             r"|\.art\(\s*[\"']([A-Za-z0-9_.-]+)|ARTIFACTS_DIR,\s*[\"']([A-Za-z0-9_.-]+)")
+
+
+def loop_sources():
+    """What the manifest means by scripts/run-until-done.sh since C1: the shim
+    and the package it exec's (minus hooks.py, the hooks' module), plus the
+    verdict schema the turn hands the CLI."""
+    files = [LOOP] + sorted(p for p in PACKAGE.glob("*.py") if p != HOOKS_MODULE)
+    files.append(PACKAGE / "verdict-schema.json")
+    assert len(files) > 5, "the package resolved to no modules — the loop sources are vacuous"
+    return files
+
+
+# C1 stage 3: these hook entry points are shims that exec phasekit_core.hooks
+# (the guard, the nudge, the plugin's probe), so the module stands for them.
+HOOK_SHIMS = (".claude/hooks/wrapup-nudge.sh", ".claude/hooks/deny-dangerous-commands.sh",
+              "plugin/hooks/run-hook.sh")
+# Readers that are not files of this repository: the Claude CLI itself.
+EXTERNAL_READERS = {"claude"}
+
+
+def source_text(rel):
+    """The text a manifest entry's file reference stands for."""
+    if rel == LOOP_REL:
+        return "".join(p.read_text(encoding="utf-8") for p in loop_sources())
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    if rel in HOOK_SHIMS:
+        assert "phasekit_core.hooks" in strip_comments(text), f"{rel} no longer execs phasekit_core.hooks"
+        text += HOOKS_MODULE.read_text(encoding="utf-8")
+    return text
+
+
+def retired(entry):
+    return "retired" in entry
 
 
 def manifest():
@@ -74,6 +125,7 @@ def swept_files():
     files += sorted(REPO_ROOT.glob("scripts/*.py"))
     files += sorted(REPO_ROOT.glob("scripts/*.mjs"))  # v0.23.0: phasekit-ui-check.mjs
     files += sorted(REPO_ROOT.glob(".claude/hooks/*.sh"))
+    files += sorted(PACKAGE.glob("*.py"))  # C1: the loop and the hooks' module
     assert files, "sweep scope resolved to no files — the sweep is vacuous"
     return files
 
@@ -107,7 +159,7 @@ def sweep_artifact_names(paths):
     for path in paths:
         code = strip_comments(path.read_text(encoding="utf-8"))
         for match in ARTIFACT_REF_RE.finditer(code):
-            name = (match.group(1) or match.group(2)).rstrip(".")
+            name = next(g for g in match.groups() if g).rstrip(".")
             if name:
                 found.setdefault(name, set()).add(path.name)
     return found
@@ -117,6 +169,7 @@ def literal_exit_codes(path):
     text = strip_comments(path.read_text(encoding="utf-8"))
     if path.suffix == ".py":
         codes = {int(c) for c in re.findall(r"sys\.exit\((\d+)\)", text)}
+        codes |= {int(c) for c in re.findall(r"\bLoopExit\((\d+)\)", text)}
         codes |= {int(c) for c in re.findall(r"^EXIT_[A-Z_]+ = (\d+)", text, re.M)}
         return codes
     return {int(c) for c in re.findall(r"\bexit\s+(\d+)\b", text)}
@@ -162,12 +215,16 @@ class EnvDeclaredIsRead(unittest.TestCase):
 
     def test_every_declared_env_var_appears_in_each_file_it_names(self):
         for entry in manifest()["env"]:
+            if retired(entry):
+                continue  # declared retired: nothing need read it (RetiredEntries)
             for rel in entry.get("read_by", []) + entry.get("set_by", []):
+                if rel in EXTERNAL_READERS and rel in entry.get("read_by", []):
+                    continue  # read by the Claude CLI, not by a file here
                 path = REPO_ROOT / rel
                 self.assertTrue(path.is_file(),
                                 f"{entry['name']}: declared file {rel} does not exist")
                 self.assertTrue(
-                    contains_name(path.read_text(encoding="utf-8"), entry["name"]),
+                    contains_name(source_text(rel), entry["name"]),
                     f"{entry['name']}: declared as read/set by {rel}, "
                     f"but that file never mentions it — a dangling declaration",
                 )
@@ -195,8 +252,8 @@ class EnvReadIsDeclared(unittest.TestCase):
     def test_every_phasekit_name_in_shipped_code_is_declared(self):
         declared = {e["name"] for e in manifest()["env"]}
         for name, files in sorted(sweep_env_names(swept_files()).items()):
-            self.assertIn(
-                name, declared,
+            self.assertTrue(
+                name in declared,
                 f"{name} (in {', '.join(sorted(files))}) is read or mentioned in "
                 f"shipped code but not declared in contracts/interface.json — "
                 f"declare it (or reclassify it) before shipping",
@@ -226,14 +283,24 @@ class EnvReadIsDeclared(unittest.TestCase):
         all_text = "".join(p.read_text(encoding="utf-8") for p in swept_files())
         for entry in constants:
             for rel in entry["set_by"]:
-                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-                self.assertRegex(
-                    text, rf"(?m)^{entry['name']}=",
+                text = source_text(rel)
+                # bash `NAME=...` at column 0, or (C1, the package) a
+                # module-level `NAME = ...` / an `os.environ["NAME"] = ...`
+                # export — an unconditional assignment either way
+                self.assertTrue(
+                    re.search(rf"(?m)^{entry['name']}=|^{entry['name']} = "
+                              rf"|^\s*os\.environ\[\"{entry['name']}\"\] = ", text),
                     f"{entry['name']}: no unconditional assignment in {rel}",
                 )
             self.assertNotRegex(
                 all_text, r"\$\{" + entry["name"] + r"[:\-=?]",
                 f"{entry['name']}: expanded with a fallback somewhere — that is "
+                f"an env input, not an internal constant; redeclare it",
+            )
+            # the package's spelling of a fallback: os.environ.get / getenv
+            self.assertNotRegex(
+                all_text, r"(environ\.get|getenv)\(\s*[\"']" + entry["name"] + r"[\"']",
+                f"{entry['name']}: read from the environment somewhere — that is "
                 f"an env input, not an internal constant; redeclare it",
             )
 
@@ -259,7 +326,9 @@ class ArtifactsBothDirections(unittest.TestCase):
         prose mentions (e.g. the orchestrator's own iteration-mode.json, which
         is deliberately NOT phasekit interface) don't force declarations."""
         declared = {e["name"] for e in manifest()["artifacts"]}
-        for name, files in sorted(sweep_artifact_names(swept_files()).items()):
+        found = sweep_artifact_names(swept_files())
+        self.assertIn("phase-approval.json", found, "the sweep sees the package's S.art(...) refs")
+        for name, files in sorted(found.items()):
             self.assertIn(
                 name, declared,
                 f"artifacts/{name} (in {', '.join(sorted(files))}) is referenced "
@@ -272,8 +341,11 @@ class ArtifactsBothDirections(unittest.TestCase):
         phasekit's scripts (it is the supervisor's deploy trigger, defined by
         phasekit's workflow docs), so its anchor is the doc that defines it."""
         corpus = "".join(p.read_text(encoding="utf-8") for p in swept_files())
+        corpus += (PACKAGE / "verdict-schema.json").read_text(encoding="utf-8")
         corpus += QUALITY_GATES.read_text(encoding="utf-8")
         for entry in manifest()["artifacts"]:
+            if retired(entry):
+                continue  # declared retired: RetiredEntries pins what may still name it
             self.assertTrue(
                 contains_name(corpus, entry["name"]),
                 f"{entry['name']}: declared but never mentioned in any shipped "
@@ -285,32 +357,107 @@ class ArtifactsBothDirections(unittest.TestCase):
             planted = Path(tmp) / "planted.sh"
             planted.write_text('cp x "$ARTIFACTS_DIR/synthetic-probe.json"\n',
                                encoding="utf-8")
-            found = sweep_artifact_names([planted])
+            planted_py = Path(tmp) / "planted.py"
+            planted_py.write_text('rm_f(S.art("synthetic-py.json"))\n'
+                                  'p = os.path.join(S.ARTIFACTS_DIR, "synthetic-join.json")\n',
+                                  encoding="utf-8")
+            found = sweep_artifact_names([planted, planted_py])
         self.assertIn("synthetic-probe.json", found)
+        self.assertIn("synthetic-py.json", found)
+        self.assertIn("synthetic-join.json", found)
 
-    def _bash_array(self, name):
-        text = LOOP.read_text(encoding="utf-8")
-        match = re.search(rf"(?m)^{name}=\((.*?)^\)", text, re.S)
-        self.assertIsNotNone(match, f"{name} array not found in run-until-done.sh")
-        items = re.findall(r'"([^"]+)"', match.group(1))
-        self.assertTrue(items, f"{name} array parsed empty — parser is vacuous")
+    def _loop_tuple(self, name):
+        """C1: the loop's sets are module constants of phasekit_core/ctx.py
+        (the bash arrays of the same names, run-until-done.sh at 395cd98)."""
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            from phasekit_core import ctx
+        finally:
+            sys.path.remove(str(REPO_ROOT))
+        items = getattr(ctx, name, None)
+        self.assertIsNotNone(items, f"{name} not found in phasekit_core/ctx.py")
+        self.assertTrue(items, f"{name} is empty — the pin is vacuous")
+        self.assertEqual(len(items), len(set(items)), f"{name} has duplicates")
         return set(items)
 
     def test_verdict_vocabulary_matches_the_loops_array(self):
-        """The loop's VERDICT_ARTIFACTS array is the single source of truth
-        for 'what counts as a session ending with an answer' (it is exported
-        to the Stop hook for exactly that reason). The manifest must carry the
-        same set, or a consumer waiting on a verdict disagrees with the loop."""
-        declared = {e["name"] for e in manifest()["artifacts"] if e["verdict"]}
-        self.assertEqual(declared, self._bash_array("VERDICT_ARTIFACTS"))
+        """The loop's VERDICT_ARTIFACTS is the single source of truth for
+        'what counts as a session ending with an answer'. The manifest must
+        carry the same set, or a consumer waiting on a verdict disagrees with
+        the loop."""
+        declared = {e["name"] for e in manifest()["artifacts"] if e["verdict"] and not retired(e)}
+        self.assertEqual(declared, self._loop_tuple("VERDICT_ARTIFACTS"))
 
     def test_transient_signal_set_matches_the_loops_array(self):
-        declared = {e["name"] for e in manifest()["artifacts"] if e["transient_signal"]}
-        self.assertEqual(declared, self._bash_array("TRANSIENT_SIGNALS"))
+        declared = {e["name"] for e in manifest()["artifacts"]
+                    if e["transient_signal"] and not retired(e)}
+        self.assertEqual(declared, self._loop_tuple("TRANSIENT_SIGNALS"))
 
     def test_hidden_set_matches_the_loops_array(self):
-        declared = {e["name"] for e in manifest()["artifacts"] if e["hidden"]}
-        self.assertEqual(declared, self._bash_array("HIDDEN_TRANSIENTS"))
+        declared = {e["name"] for e in manifest()["artifacts"] if e["hidden"] and not retired(e)}
+        self.assertEqual(declared, self._loop_tuple("HIDDEN_TRANSIENTS"))
+
+
+class RetiredEntries(unittest.TestCase):
+    """C1 (design 1.1): an entry carrying `retired` stays in the manifest so a
+    consumer reading an old name learns it is gone, but it is exempt from
+    declared ⊆ read — and the reverse must hold instead: no live code reads it."""
+
+    def _retired(self):
+        m = manifest()
+        out = [("env", e["name"], e) for e in m["env"] if retired(e)]
+        out += [("artifacts", e["name"], e) for e in m["artifacts"] if retired(e)]
+        out += [("exit_codes", k, v) for k, v in m["exit_codes"].items()
+                if isinstance(v, dict) and retired(v)]
+        return out
+
+    def test_retired_entries_say_when_and_why(self):
+        found = self._retired()
+        self.assertTrue(found, "expected the C1 retirements (PHASEKIT_STOP_BLOCK_LIMIT, "
+                               ".stop-hook-blocks, require-verdict.sh)")
+        for family, name, entry in found:
+            with self.subTest(family=family, name=name):
+                self.assertIsInstance(entry["retired"], str)
+                self.assertRegex(entry["retired"], r"^v\d+\.\d+\.\d+ ", "names the release that retired it")
+
+    def test_a_retired_env_name_is_read_by_no_live_code(self):
+        names = [n for f, n, _ in self._retired() if f == "env"]
+        self.assertIn("PHASEKIT_STOP_BLOCK_LIMIT", names)
+        for path in swept_files():
+            code = strip_comments(path.read_text(encoding="utf-8"))
+            for name in names:
+                self.assertFalse(contains_name(code, name),
+                                 f"{name} is declared retired but {path.relative_to(REPO_ROOT)} reads it")
+
+    def test_a_retired_artifact_is_only_ever_deleted(self):
+        """The retired counter's `retired` text allows exactly one live use:
+        iteration cleanup deleting a pre-retirement leftover."""
+        names = [n for f, n, _ in self._retired() if f == "artifacts"]
+        self.assertIn(".stop-hook-blocks", names)
+        for name in names:
+            uses = []
+            for path in swept_files():
+                for line in strip_comments(path.read_text(encoding="utf-8")).splitlines():
+                    if contains_name(line, name):
+                        uses.append((path.relative_to(REPO_ROOT), line.strip()))
+            for where, line in uses:
+                self.assertRegex(line, r"^(rm_f\(|rm -f )", f"{name}: a live use that is not a deletion: {where}: {line}")
+            self.assertNotIn(name, ArtifactsBothDirections()._loop_tuple("TRANSIENT_SIGNALS"))
+            self.assertNotIn(name, ArtifactsBothDirections()._loop_tuple("VERDICT_ARTIFACTS"))
+
+    def test_no_live_entry_names_a_retired_file(self):
+        """A retired script reads and writes nothing, so no live entry may
+        claim it does (its read_by/set_by/writers/consumers)."""
+        files = {n for f, n, _ in self._retired() if f == "exit_codes"}
+        self.assertIn(".claude/hooks/require-verdict.sh", files)
+        m = manifest()
+        for family in ("env", "artifacts"):
+            for entry in m[family]:
+                if retired(entry):
+                    continue
+                for key in ("read_by", "set_by", "writers", "consumers"):
+                    for rel in entry.get(key, []):
+                        self.assertNotIn(rel, files, f"{family} {entry['name']}: {key} names the retired {rel}")
 
 
 class ExitCodes(unittest.TestCase):
@@ -322,7 +469,10 @@ class ExitCodes(unittest.TestCase):
             if rel == "conventions":
                 continue
             declared = {int(c) for c in spec["codes"]}
-            found = literal_exit_codes(REPO_ROOT / rel)
+            found = set()
+            for path in (loop_sources() if rel == LOOP_REL else [REPO_ROOT / rel]):
+                if path.suffix != ".json":
+                    found |= literal_exit_codes(path)
             self.assertLessEqual(
                 found, declared,
                 f"{rel} exits literal code(s) {sorted(found - declared)} the "
@@ -334,7 +484,14 @@ class ExitCodes(unittest.TestCase):
         literal and every literal is declared."""
         for rel in (".claude/hooks/require-verdict.sh",
                     ".claude/hooks/deny-dangerous-commands.sh"):
-            declared = {int(c) for c in manifest()["exit_codes"][rel]["codes"]}
+            spec = manifest()["exit_codes"][rel]
+            declared = {int(c) for c in spec["codes"]}
+            if retired(spec):
+                # C1: the Stop hook is retired — its file stays a no-op that
+                # only ever exits 0 (the `retired` text says so)
+                self.assertEqual(literal_exit_codes(REPO_ROOT / rel), {0}, rel)
+                self.assertIn(0, declared, rel)
+                continue
             self.assertEqual(declared, literal_exit_codes(REPO_ROOT / rel), rel)
 
     def test_checker_exit_constants_match_the_manifest(self):
@@ -353,8 +510,8 @@ class ExitCodes(unittest.TestCase):
         self.assertIn("LOOP", spec["codes"]["5"].upper(),
                       "code 5's entry must say the loop, not the checker, emits it")
         self.assertRegex(
-            LOOP.read_text(encoding="utf-8"),
-            r'record_verify_failure\s+"phasekit upgrade"\s+"contracts"\s+5\b',
+            source_text(LOOP_REL),
+            r'record_verify_failure\(\s*"phasekit upgrade",\s*"contracts",\s*5\b',
             "the loop no longer records synthetic exit 5 for a missing checker — "
             "update the manifest's code-5 entry",
         )

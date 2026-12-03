@@ -37,6 +37,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
+from _core_bridge import declared_text  # C1: a shim's declaring text is its module's
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL = REPO_ROOT / "scripts" / "phasekit-rules.py"
@@ -690,7 +691,7 @@ class SessionsAreTold(unittest.TestCase):
         self.assertEqual(conv["marker"], REG)
         for rel in conv["declared_in"]:
             with self.subTest(file=rel):
-                self.assertIn(REG, self._read(rel))
+                self.assertIn(REG, declared_text(rel))
         art = {a["name"]: a for a in m["artifacts"]}
         for name in ("phase-approval.json", "project-complete.json"):
             self.assertIn("rules_touched", art[name]["keys"], name)

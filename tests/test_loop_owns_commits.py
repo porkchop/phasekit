@@ -1428,19 +1428,13 @@ class ContractPins(unittest.TestCase):
         # guard (.claude/hooks/deny-dangerous-commands.sh execs
         # phasekit_core/hooks.py); the declaring text is the module's. Each
         # shim must still name its module, so the mapping cannot go stale.
-        core = "".join((REPO_ROOT / "phasekit_core" / f).read_text()
-                       for f in sorted(os.listdir(REPO_ROOT / "phasekit_core")) if f.endswith(".py"))
-        shims = {"scripts/run-until-done.sh": ("phasekit_core.__main__", core),
-                 ".claude/hooks/deny-dangerous-commands.sh": ("phasekit_core.hooks", (REPO_ROOT / "phasekit_core" / "hooks.py").read_text())}
-        for rel, (module, _text) in shims.items():
-            self.assertIn(module, (REPO_ROOT / rel).read_text(), rel)
+        from _core_bridge import declared_text
         for name, marker in (("loop-owns-commits", RULE), ("planned-paths", "Planned paths:")):
             c = self.conv[name]
             self.assertEqual(c["marker"], marker)
             for rel in c["declared_in"]:
                 with self.subTest(convention=name, file=rel):
-                    text = shims[rel][1] if rel in shims else (REPO_ROOT / rel).read_text()
-                    self.assertIn(marker, text)
+                    self.assertIn(marker, declared_text(rel))
 
     def test_the_guard_reads_stdin_first(self):
         # C1 stage 3: phasekit_core/hooks.py — run_hook drains stdin, and
