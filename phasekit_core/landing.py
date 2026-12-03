@@ -253,7 +253,7 @@ def synthesize_completion():
     }
     try:
         jsonio.write(S.art("project-complete.json"), commit.completion_key_order(rec))
-    except OSError:
+    except (OSError, ValueError):
         return False
     out("boundary-state: the approval carries final_phase: true and no completion record exists — recorded artifacts/project-complete.json from it (step 3).")
     return True

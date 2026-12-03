@@ -39,16 +39,41 @@ from .ctx import (S, out, err, flush, git, git_ok, git_out, rev, current_branch,
 SYNTH_PREFIX = "phasekit run-until-done.sh — boundary-state step 3"
 
 
-def print_json_summary(path):
-    """print_json_summary (427-430): `jq -r '.' file`."""
-    v = jsonio.load(path)
-    if v is None and not os.path.isfile(path):
+JQ_PARSE_RC = 5      # jq's exit status for an input it cannot parse (jq 1.7+; 1.6 exited 2)
+
+
+def print_json_summary(path, exit_on_error=False):
+    """print_json_summary (427-430): `jq -r '.' file` — every value in the
+    file, a string raw. C1 stage 4 (review L5): an unparsable file prints
+    jq's parse-error line on stderr (after the values before it) and returns
+    False, where the port printed `null`. `exit_on_error` is the bash's
+    `set -e` at a call site without `|| true` (the loop body, 8375-8813): the
+    loop exits with jq's status, as the bash did."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+    except OSError:
         return False
-    if isinstance(v, str):
-        out(v)
-    else:
-        out(jsonio.dumps(v))
-    return True
+    dec, i, n = json.JSONDecoder(), 0, len(text)
+    while True:
+        while i < n and text[i] in " \t\n\r":
+            i += 1
+        if i >= n:
+            return True
+        try:
+            v, i = dec.raw_decode(text, i)
+        except ValueError as e:
+            line = getattr(e, "lineno", 1)
+            col = getattr(e, "colno", 0)
+            msg = getattr(e, "msg", str(e))
+            err("jq: parse error: %s at line %d, column %d" % (msg, line, col))
+            if exit_on_error:
+                raise landing.LoopExit(JQ_PARSE_RC)
+            return False
+        try:
+            out(v if isinstance(v, str) else jsonio.dumps(v))
+        except ValueError:
+            out(json.dumps(v, indent=2, ensure_ascii=False))     # jq prints what it read
 
 
 # --- the transient vocabulary --------------------------------------------------
@@ -548,7 +573,10 @@ def rewrite_json_keeping_mtime(path, obj):
     """_rewrite_json_keeping_mtime (3456-3477). True = rewritten."""
     if os.path.basename(path) == "project-complete.json":
         obj = completion_key_order(obj)
-    content = (jsonio.dumps(obj) + "\n").encode("utf-8", "surrogateescape")
+    try:
+        content = (jsonio.dumps(obj) + "\n").encode("utf-8", "surrogateescape")
+    except ValueError:      # a number out of JSON's range (L2): the file stays as written
+        return False
     try:
         with open(path, "rb") as fh:
             if fh.read() == content:
@@ -608,7 +636,8 @@ def normalize_deferral_keys(f):
     if not os.path.isfile(f):
         return
     obj = jsonio.load(f)
-    if not isinstance(obj, dict) or obj.get("deferrals") is None:
+    # `.deferrals // empty`: jq's alternative folds false like null (C1 stage 4, review L6: silent)
+    if not isinstance(obj, dict) or obj.get("deferrals") is None or obj.get("deferrals") is False:
         return
     d = obj["deferrals"]
     name = os.path.basename(f)
@@ -787,12 +816,16 @@ def compose_deferrals_ledger():
     reopened = sorted(set(st["reopened"]))
     if reopened:
         err("run-until-done: WARN — deferral key(s) %s were closed earlier; a record re-listing them does not reopen them (use a new key) — v0.18.0 deferral ledger." % ", ".join(reopened))
-    content = (jsonio.dumps(nxt) + "\n").encode("utf-8", "surrogateescape")
+    try:
+        content = (jsonio.dumps(nxt) + "\n").encode("utf-8", "surrogateescape")
+    except ValueError:      # L2: a number out of JSON's range is never written as `Infinity`
+        err("run-until-done: WARN — the deferral ledger was not updated: a deferral carries a number out of JSON's range (deferred-scope gate).")
+        content = None
     try:
         with open(ledger, "rb") as fh:
-            same = fh.read() == content
+            same = content is None or fh.read() == content
     except OSError:
-        same = False
+        same = content is None
     if not same:
         try:
             with open(ledger, "wb") as fh:

@@ -2777,3 +2777,176 @@ class CoreStructuralPins(unittest.TestCase):
         self.assertLess(top.index("boundary_complete_here"), top.index("deadline pacing"))
         self.assertIn("if recover.boundary_complete():", _core_src("wrapup.wrapup_commit"))
         self.assertIn("if recover.boundary_complete():", _core_src("wrapup.deadline_lastresort_commit"))
+
+
+class ReviewLandingFixes(unittest.TestCase):
+    """C1 stage 4: the landing-core review's findings L1-L6 (foundry-meta
+    reviews/PROGRAMME-2026-11-08-audit.md, 2026-12-03 10:05Z; design §5.2),
+    each with its regression test. L1 drives the loop in this layout; the
+    rest drive the ported functions."""
+
+    # -- L1: SIGTERM runs the exit trap (bash ran `trap … EXIT` on a TERM) ----
+    def test_a_terminated_loop_runs_its_exit_trap(self):
+        import glob
+        import signal
+        repo = Repo(squash=False)
+        self.addCleanup(repo.cleanup)
+        repo.scenario("sleep 25\n")
+        env = dict(os.environ)
+        for v in ("PHASEKIT_SESSION_DEADLINE", "PHASEKIT_BOUNDARY_KILL_PROBE", "PHASEKIT_SQUASH_TARGET",
+                  "PHASEKIT_WORK_BRANCH", "MAX_ITERATIONS"):
+            env.pop(v, None)
+        tmpd = tempfile.mkdtemp(prefix="pk-term-")
+        self.addCleanup(shutil.rmtree, tmpd, True)
+        env.update({"PHASEKIT_NO_UPDATE_CHECK": "1", "PHASEKIT_ITER_RETRY": "0", "STUB_DIR": str(repo.stub),
+                    "GIT_CONFIG_NOSYSTEM": "1", "GATE": "logging", "TMPDIR": tmpd,
+                    "PHASEKIT_SESSION_DEADLINE": str(int(time.time()) + 3600)})
+        env = repo.layout.env(env)
+        p = subprocess.Popen(repo.layout.loop_cmd(), cwd=repo.repo, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        stub_calls = repo.stub / "calls"
+        for _ in range(150):            # the turn has started: watchdog and completion guard forked
+            if stub_calls.exists():
+                break
+            time.sleep(0.1)
+        time.sleep(1)
+        kids = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+        self.assertTrue(kids, "the loop has children mid-turn (the watchdog, the guard, the turn)")
+        p.send_signal(signal.SIGTERM)
+        try:
+            out, _ = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            self.fail("the loop did not exit on TERM")
+        time.sleep(1)
+        alive = [k for k in kids if os.path.exists("/proc/%s" % k)
+                 and b"sleep" not in open("/proc/%s/cmdline" % k, "rb").read()]
+        for k in kids:
+            try:
+                os.kill(int(k), signal.SIGKILL)
+            except OSError:
+                pass
+        self.assertEqual(p.returncode, 143, out[-2000:])
+        self.assertFalse((repo.repo / "artifacts/logs/.loop-env").exists(), "the exit trap removes .loop-env")
+        self.assertEqual(glob.glob(os.path.join(tmpd, "phasekit-loop.*")), [], "the loop's tmp dir is removed")
+        self.assertEqual([k for k in alive if k], [], "the watchdog and the completion guard are reaped")
+
+    def test_the_forked_children_reset_term_to_the_default(self):
+        from _core_bridge import core_src
+        self.assertIn("signal.signal(signal.SIGTERM, signal.SIG_DFL)", core_src("watchdog.arm_deadline_watchdog"))
+        self.assertIn("signal.signal(signal.SIGTERM, signal.SIG_DFL)", core_src("turn.completion_guard_start"))
+
+    # -- L2: never `Infinity` ---------------------------------------------------
+    def test_an_out_of_range_number_is_never_written_as_infinity(self):
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from phasekit_core import jsonio
+        v = jsonio.loads('{"k": 1E400}')
+        with self.assertRaises(ValueError):
+            jsonio.dumps(v)
+        d = Path(tempfile.mkdtemp(prefix="pk-l2-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        f = d / "x.json"
+        f.write_text('{"keep": true}\n')
+        with self.assertRaises(ValueError):
+            jsonio.write(str(f), v)
+        self.assertEqual(f.read_text(), '{"keep": true}\n', "the file is left as it was, never truncated")
+        self.assertEqual(jsonio.dumps({"a": 1.5, "b": 1e300}), '{\n  "a": 1.5,\n  "b": 1e+300\n}')
+
+    def test_an_approval_with_an_out_of_range_number_is_left_as_written(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l2-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        art = d / "artifacts" / "phase-approval.json"
+        text = '{"phase": "p", "deferrals": [{"item": "AC#3 later", "reason": "r", "cost": 1E400}]}\n'
+        art.write_text(text)
+        r = call_core("commit.normalize_deferral_keys", str(art), cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(art.read_text(), text)
+        self.assertNotIn("Infinity", art.read_text())
+
+    # -- L3: a non-UTF-8 path prints its bytes ---------------------------------
+    def test_a_latin1_name_prints_under_a_strict_utf8_locale(self):
+        root = str(Path(__file__).resolve().parent.parent)
+        boot = ("import sys; sys.path.insert(0, %r); from phasekit_core import __main__ as m, loop; "
+                "loop.main = lambda e, r, a: (print('dirty: caf\\udce9.txt'), "
+                "sys.stderr.write('dirty: caf\\udce9.txt\\n'), 0)[2]; "
+                "sys.argv = ['x', 'e', 'r']; m.entry()" % root)
+        env = {"PATH": os.environ.get("PATH", ""), "LANG": "en_US.UTF-8", "HOME": os.environ.get("HOME", "/")}
+        r = subprocess.run(["python3", "-I", "-B", "-c", boot], capture_output=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"dirty: caf\xe9.txt\n")
+        self.assertEqual(r.stderr, b"dirty: caf\xe9.txt\n")
+
+    # -- L4: NOW at any depth ----------------------------------------------------
+    def test_now_is_filled_in_at_any_depth(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l4-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+        drv = ("import sys; sys.path.insert(0, %r); from phasekit_core import journal; from phasekit_core.ctx import S; "
+               "S.ROOT_DIR = %r; S.ARTIFACTS_DIR = %r; "
+               "journal.set_fields(top=journal.NOW, nested={'at': journal.NOW, 'list': [journal.NOW, 1]})"
+               % (str(Path(__file__).resolve().parent.parent), str(d), str(d / "artifacts")))
+        r = subprocess.run(["python3", "-c", drv], cwd=d, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads((d / "artifacts" / "boundary-state.json").read_text())
+        self.assertRegex(rec["top"], r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(rec["nested"]["at"], rec["top"])
+        self.assertEqual(rec["nested"]["list"], [rec["top"], 1])
+        del call_core
+
+    # -- L5: an unparsable artifact prints jq's parse error, not `null` ---------
+    def test_an_unparsable_artifact_prints_a_parse_error(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l5-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        bad = d / "artifacts" / "phase-blocked.json"
+        bad.write_text('{"reason": "x"} {bad')
+        r = call_core("commit.print_json_summary", str(bad), cwd=str(d))
+        self.assertEqual(r.returncode, 1, "returns False")
+        self.assertIn('"reason": "x"', r.stdout, "the values before the error are printed, as jq does")
+        self.assertNotIn("null", r.stdout)
+        self.assertRegex(r.stderr, r"jq: parse error: .* at line 1, column \d+")
+        r = call_core("commit.print_json_summary", str(bad), True, cwd=str(d))
+        self.assertEqual(r.returncode, 5, "set -e: the loop exits with jq's status")
+        bad.write_text('"a string"\n')
+        r = call_core("commit.print_json_summary", str(bad), cwd=str(d))
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "a string"))
+
+    def test_the_call_sites_keep_the_bash_control_flow(self):
+        """`|| true` at 8348/8350 (the recovery print) and inside
+        commit_pending_approval_first (called `|| rc=$?`); `set -e` everywhere
+        else in the loop body."""
+        from _core_bridge import core_src
+        self.assertNotIn("exit_on_error", core_src("commit.commit_pending_approval_first"))
+        body = core_src("loop._body")
+        self.assertEqual(body.count("exit_on_error=True"), 5)
+        self.assertIn('print_json_summary(S.art("project-complete.json"))\n', body)
+        self.assertIn("exit_on_error=True", core_src("loop._blocked_exit"))
+
+    def test_an_unparsable_approval_stops_the_loop_as_set_e_did(self):
+        repo = Repo(squash=False)
+        self.addCleanup(repo.cleanup)
+        repo.scenario("printf '{bad' > artifacts/phase-approval.json\n")
+        r = repo.run({"MAX_ITERATIONS": "1"})
+        self.assertEqual(r.returncode, 5, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn("Phase approval artifact detected:", r.stdout)
+        self.assertIn("jq: parse error:", r.stderr)
+
+    # -- L6: `deferrals: false` is silent, like null -----------------------------
+    def test_a_false_deferrals_field_is_silent_like_null(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l6-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        art = d / "artifacts" / "phase-approval.json"
+        art.write_text('{"phase": "p", "deferrals": false}\n')
+        r = call_core("commit.normalize_deferral_keys", str(art), cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("WARN", r.stderr)
+        self.assertEqual(art.read_text(), '{"phase": "p", "deferrals": false}\n')

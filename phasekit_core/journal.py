@@ -234,12 +234,24 @@ def boundary_mark_killed(mode="kill"):
 
 def set_fields(**fields):
     """`_boundary_write '.a = $a | .b = $b'` for plain top-level assignments
-    (in order)."""
+    (in order). NOW stands for jq's `$now` at any depth of a value (C1 stage
+    4, review L4: a nested one was written as an unserialisable object and
+    the write dropped silently)."""
     def f(cur, now):
         for k, v in fields.items():
-            cur[k] = now if v is NOW else v
+            cur[k] = _with_now(v, now)
         return cur
     return write(f)
+
+
+def _with_now(v, now):
+    if v is NOW:
+        return now
+    if isinstance(v, dict):
+        return {k: _with_now(x, now) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_with_now(x, now) for x in v]
+    return v
 
 
 def delete_field(key):

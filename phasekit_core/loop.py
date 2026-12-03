@@ -23,6 +23,7 @@ import hmac
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -364,7 +365,7 @@ def _int_env(name, default, warn=True):
 
 def _blocked_exit(header):
     out(header)
-    commit.print_json_summary(S.art("phase-blocked.json"))
+    commit.print_json_summary(S.art("phase-blocked.json"), exit_on_error=True)     # set -e (L5)
     raise LoopExit(2)
 
 
@@ -392,13 +393,39 @@ def main(engine_dir, root_dir, argv):
     os.environ["PHASEKIT_ARTIFACTS_DIR"] = S.ARTIFACTS_DIR
     S.PHASE_BOUND_PARTIALS = _int_env("PHASEKIT_PHASE_BOUND_PARTIALS", 8)
     S.PHASE_BOUND_SESSIONS = _int_env("PHASEKIT_PHASE_BOUND_SESSIONS", 4)
+    _on_sigterm.fired = False
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         _setup_loop_tmp(first)
         return _body(first, argv[1:])
     except LoopExit as e:
         return e.code
+    except LoopTerm:
+        return 143
     finally:
         exit_trap()
+
+
+class LoopTerm(BaseException):
+    """The loop's exit on a TERM (L1): a BaseException, so no `except
+    Exception` on the way out (a `|| true` port) can swallow it."""
+
+
+def _on_sigterm(signum, frame):
+    """NEW (C1 stage 4, review L1): bash ran its `trap … EXIT` on a TERM (the
+    loop never trapped TERM itself; a TERM'd bash runs the EXIT trap and
+    exits 128+15). The Python loop raises its exit with 143 so `exit_trap()`
+    runs — the carried/synthesized completion record dropped, the watchdog
+    and completion-guard children killed and reaped, `.loop-env` and the
+    loop's tmp dir removed. A second TERM while that runs is ignored (the
+    trap finishes). The forked children reset TERM to the default."""
+    if _on_sigterm.fired:
+        return
+    _on_sigterm.fired = True
+    raise LoopTerm()
+
+
+_on_sigterm.fired = False
 
 
 _LEARNINGS_MARKER_LINE = re.compile(r"^[ \t\n\r\f\v]*<!--[ \t\n\r\f\v]*phasekit:[ \t\n\r\f\v]*learnings[ \t\n\r\f\v]+priority-ordered[ \t\n\r\f\v]*-->[ \t\n\r\f\v]*$")
@@ -530,7 +557,7 @@ def _body(first, rest):
                 return 0
         elif S.BRANCH_INTEGRITY_BLOCKED == 1:
             err("Stopping: the landing cannot proceed — the work branch cannot be squashed onto %s, or the completion's tree cannot be judged (see artifacts/phase-blocked.json)." % (S.SQUASH_TARGET or "its target"))
-            commit.print_json_summary(S.art("phase-blocked.json"))
+            commit.print_json_summary(S.art("phase-blocked.json"), exit_on_error=True)     # set -e (L5)
             return 2
         else:
             ap, pc = S.art("phase-approval.json"), S.art("project-complete.json")
@@ -649,7 +676,7 @@ def _body(first, rest):
         ap, pc = S.art("phase-approval.json"), S.art("project-complete.json")
         if landing.completion_record_claims():
             out("Project complete artifact detected:")
-            commit.print_json_summary(pc)
+            commit.print_json_summary(pc, exit_on_error=True)     # set -e (L5)
             light_review_skip = 0
             if (S.ITERATION_MODE == "light" and light_review_done == 0 and landing.completion_blob_at_head()
                     and jsonio.raw(journal.boundary_get("completion_snapshot", "blob", default="")) == landing.completion_blob_at_head()):
@@ -687,7 +714,7 @@ def _body(first, rest):
         retry_pending = S.PENDING_COMMIT_RETRY == "phase-approval" and os.path.isfile(ap)
         if landing.artifact_written_this_iteration(ap) or retry_pending:
             out("Phase approval artifact detected:")
-            commit.print_json_summary(ap)
+            commit.print_json_summary(ap, exit_on_error=True)     # set -e (L5)
             crc = landing.land_boundary(1, "iteration", 1)
             if recover.boundary_complete():
                 S.PENDING_COMMIT_RETRY = ""
@@ -710,7 +737,7 @@ def _body(first, rest):
 
         if os.path.isfile(S.art("phase-update.json")):
             out("Phase update artifact detected:")
-            commit.print_json_summary(S.art("phase-update.json"))
+            commit.print_json_summary(S.art("phase-update.json"), exit_on_error=True)     # set -e (L5)
             crc = commit.commit_from_artifact(S.art("phase-update.json"), "chore(workflow): update phase plan and roadmap")
             if crc == 0:
                 iteration += 1
@@ -723,7 +750,7 @@ def _body(first, rest):
 
         if os.path.isfile(S.art("phase-blocked.json")):
             out("Phase blocked artifact detected:")
-            commit.print_json_summary(S.art("phase-blocked.json"))
+            commit.print_json_summary(S.art("phase-blocked.json"), exit_on_error=True)     # set -e (L5)
             if S.ITERATION_MODE == "light":
                 prompt.write_light_escalation("phase_blocked", "the session wrote phase-blocked.json", iteration)
                 return 2

@@ -131,7 +131,7 @@ def deadline_lastresort_commit(mode="kill"):
             cur["note"] = (cur.get("note") if cur.get("note") is not None else "") + note_tail
             cur["ts"] = ts
             jsonio.write(baton, cur)
-        except (TypeError, AttributeError, OSError):
+        except (TypeError, AttributeError, OSError, ValueError):
             pass
     else:
         next_step = "audit the last wip commit as IN-PROGRESS IMPLEMENTATION from a killed session: re-derive what is verified, keep it, finish the rest or edit it back (never git checkout/reset/stash — the loop owns every commit); an uncommitted artifacts/phase-approval.json, project-complete.json or ready-to-deploy.json on disk is the session's own (the wip kept them out, unstaged) — the loop lands them verify-gated with the rest of the tree, do not delete or rebuild them (a completion whose landing was refused and never re-claimed is removed at the next start)"

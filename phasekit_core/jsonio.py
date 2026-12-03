@@ -15,8 +15,12 @@ def dumps(obj):
 
     C1-DEVIATION 5: invalid UTF-8 is kept as raw bytes (jq wrote U+FFFD);
     integers past 2^53 and float spellings follow Python's json.
+    C1 stage 4 (review L2): a float out of JSON's range (inf/nan — `1E400`
+    read back) raises ValueError instead of writing `Infinity`, which is not
+    JSON; every writer's existing failure path (the WARN, the file left as it
+    was) takes it.
     """
-    s = json.dumps(obj, indent=2, ensure_ascii=False)
+    s = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)
     return s.replace("\x7f", "\\u007f")
 
 
@@ -27,9 +31,11 @@ def dumps_c(obj):
 
 
 def write(path, obj):
-    """`jq ... > path`."""
+    """`jq ... > path`. The text is made before the file is opened, so a
+    value dumps() refuses (L2) leaves the file as it was."""
+    text = dumps(obj) + "\n"
     with open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
-        fh.write(dumps(obj) + "\n")
+        fh.write(text)
 
 
 def load(path):

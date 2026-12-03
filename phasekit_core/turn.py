@@ -274,7 +274,7 @@ def reconcile(verdict):
     p = S.art(VERDICT_FILES[verdict["verdict"]])
     try:
         jsonio.write(p, verdict["artifact"])
-    except OSError as e:
+    except (OSError, ValueError) as e:
         err("run-until-done: could not materialise artifacts/%s from the turn's structured verdict (%s)." % (VERDICT_FILES[verdict["verdict"]], e))
         return "none"
     out("run-until-done: the turn ended with its verdict as structured output and no artifact — wrote artifacts/%s from it (design §4.2)." % VERDICT_FILES[verdict["verdict"]])

@@ -247,6 +247,7 @@ def arm_deadline_watchdog(deadline):
     pid = os.fork()
     if pid == 0:
         try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)      # C1 stage 4 (L1): not the loop's TERM handler
             fd = os.open(S.art("logs/deadline-watchdog.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             nul = os.open(os.devnull, os.O_RDONLY)
             os.dup2(nul, 0)

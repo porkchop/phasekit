@@ -8,6 +8,14 @@ from . import loop
 
 
 def entry():
+    # C1 stage 4 (review L3): bash printed a path's bytes whatever the locale;
+    # under a strict UTF-8 stdout (LANG=en_US.UTF-8, no UTF-8 mode) a
+    # non-UTF-8 file name read with surrogateescape crashed the print.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="surrogateescape")
+        except (AttributeError, ValueError):
+            pass
     argv = sys.argv[1:]
     if len(argv) < 2:
         sys.stderr.write("phasekit_core: usage: ENGINE_DIR ROOT_DIR [args...]\n")
