@@ -192,12 +192,28 @@ class TheLoopNeverStagesTheLock(unittest.TestCase):
         r = repo.run(env={"MAX_ITERATIONS": "1"})
         self.assertTrue(_in_head(repo.repo, LOCK), r.stdout + r.stderr)
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_every_commit_path_unstages_it_and_the_loop_excludes_it(self):
-        self.assertIn('".scaffold/manifest.json.lock"',
-                      H._extract_block(r"^ensure_transients_excluded\(\) \{", r"^\}"))
-        self.assertIn(".scaffold/manifest.json.lock",
-                      H._extract_block(r"^unstage_transient_adds\(\) \{", r"^\}"))
+        # C1 stage 3B: commit.ensure_transients_excluded and
+        # commit.unstage_transient_adds, driven on a scratch repo.
+        sys.path.insert(0, str(TESTS))
+        from _core_bridge import call_core, core_src
+        root, proj = _new_repo("pk-lock-core-")
+        self.addCleanup(shutil.rmtree, root, True)
+        (proj / "artifacts").mkdir()
+        _git(proj, "commit", "-q", "--allow-empty", "-m", "base")
+        r = call_core("commit.ensure_transients_excluded", cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        exclude = (proj / ".git" / "info" / "exclude").read_text().splitlines()
+        self.assertIn(LOCK, exclude)
+        (proj / ".scaffold").mkdir()
+        (proj / LOCK).write_text("")
+        _git(proj, "add", "-f", LOCK)
+        r = call_core("commit.unstage_transient_adds", cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(LOCK, _git(proj, "diff", "--cached", "--name-only").stdout.split())
+        # every commit path stages through it
+        self.assertIn("unstage_transient_adds()", core_src("commit.stage_landing_tree"))
+        self.assertIn("commit.unstage_transient_adds()", core_src("wrapup.wrapup_commit"))
 
 
 # ---------------------------------------------------------------------------

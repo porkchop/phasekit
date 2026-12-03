@@ -167,6 +167,22 @@ def _bash_call(target, outfile, args):
     return rc
 
 
+def core_src(qualname):
+    """The source of phasekit_core.<module>.<fn> (qualname "module.fn"), or of
+    the whole module (qualname "module."): structural pins on the PORTED loop
+    (C1 stage 3B), the counterpart of the old bash-text extractions."""
+    import importlib
+    import inspect
+    mod, _, fn = qualname.rpartition(".")
+    m = importlib.import_module("phasekit_core." + mod)
+    return inspect.getsource(getattr(m, fn) if fn else m)
+
+
+def core_texts():
+    """{file name: text} of every phasekit_core module (C1 stage 3B)."""
+    return {p.name: p.read_text() for p in sorted((REPO_ROOT / "phasekit_core").glob("*.py"))}
+
+
 def main(argv):
     if argv and argv[0] == "--call":
         return _call(argv[1])

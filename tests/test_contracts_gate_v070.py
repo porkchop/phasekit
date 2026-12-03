@@ -316,52 +316,84 @@ class ConformanceNeverNeedsAProvider(GateFixture):
 
 
 class LoopWiringTest(unittest.TestCase):
-    """Structural pins on run-until-done.sh's integration of the gate."""
+    """The loop's integration of the gate (C1 stage 3B: the bash-text pins are
+    re-judged on phasekit_core.gate — run_contracts_gate and run_verify_gate
+    driven in a scratch repo, the call order read from their source)."""
 
     def setUp(self):
-        self.text = LOOP_SCRIPT.read_text(encoding="utf-8")
+        sys.path.insert(0, str(REPO_ROOT / "tests"))
+        import _core_bridge
+        self.core = _core_bridge
+        self.root = Path(tempfile.mkdtemp(prefix="pk-cg-wiring-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "artifacts").mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t"),
+                     ("config", "user.name", "t"), ("commit", "-q", "--allow-empty", "-m", "i")):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        # an engine with no checker: the declaration-without-checker case
+        self.engine = Path(tempfile.mkdtemp(prefix="pk-cg-engine-"))
+        self.addCleanup(shutil.rmtree, self.engine, True)
 
-    def _fn(self, name):
-        return self.text.split(name + "() {", 1)[1].split("\n}", 1)[0]
+    def _call(self, func, **env):
+        e = {"PHASEKIT_CONTRACTS_SKIP": "", "VERIFY_SKIP": "", "PHASEKIT_VERIFY_CMD": ""}
+        e.update(env)
+        return self.core.call_core(func, cwd=self.root, env=e, state={"ENGINE_DIR": str(self.engine)})
+
+    def _declare(self):
+        (self.root / "contracts.yaml").write_text("dependencies: []\n")
+
+    def _failed(self):
+        p = self.root / "artifacts" / "phase-verify-failed.json"
+        return json.loads(p.read_text()) if p.exists() else None
 
     def test_parses(self):
         r = subprocess.run(["bash", "-n", str(LOOP_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_contracts_gate_runs_inside_the_verify_gate(self):
-        self.assertIn("run_contracts_gate() {", self.text)
-        self.assertIn("run_contracts_gate", self._fn("run_verify_gate"))
+        self.assertIn("def run_contracts_gate(", self.core.core_src("gate."))
+        self.assertIn("if not run_contracts_gate():", self.core.core_src("gate.run_verify_gate"))
+        self._declare()
+        r = self._call("gate.run_verify_gate")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self._failed()["label"], "contracts")
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_contracts_gate_runs_before_the_verify_skip_bypass(self):
         """VERIFY_SKIP is set routinely for red TDD commits; if it also
         switched off contract authenticity, the gate would be off exactly when
         a red gate is applying the pressure to cheat."""
-        body = self._fn("run_verify_gate")
-        # Compare CODE positions, not comment text — a comment naming
-        # VERIFY_SKIP earlier must not be able to satisfy this.
+        body = self.core.core_src("gate.run_verify_gate")
         self.assertLess(
-            body.index("if ! run_contracts_gate; then"),
-            body.index('if [[ "${VERIFY_SKIP:-}" == "1" ]]; then'),
+            body.index("if not run_contracts_gate():"),
+            body.index('if os.environ.get("VERIFY_SKIP", "") == "1":'),
         )
+        # driven: VERIFY_SKIP=1 with an unverifiable declaration is still red
+        self._declare()
+        r = self._call("gate.run_verify_gate", VERIFY_SKIP="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("bypassing pre-commit verify gate", r.stdout)
+        self.assertEqual(self._failed()["label"], "contracts")
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_contracts_gate_is_inert_without_a_declaration(self):
-        self.assertIn('[[ -f "$ROOT_DIR/contracts.yaml" ]] || return 0',
-                      self._fn("run_contracts_gate"))
+        r = self._call("gate.run_contracts_gate")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertIsNone(self._failed())
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_failure_capture_is_shared_by_both_gates(self):
         """A second copy of the capture logic is how wrapup_commit silently
         lost the post-verify gates before v0.6.6."""
-        self.assertIn("record_verify_failure() {", self.text)
-        self.assertIn("record_verify_failure", self._fn("run_contracts_gate"))
-        self.assertIn("record_verify_failure", self._fn("run_verify_gate"))
-        # Exactly one writer of the failure artifact's `verify_failed` field.
-        self.assertEqual(self.text.count("verify_failed: true"), 1)
+        self.assertIn("def record_verify_failure(", self.core.core_src("gate."))
+        self.assertIn("record_verify_failure(", self.core.core_src("gate.run_contracts_gate"))
+        self.assertIn("record_verify_failure(", self.core.core_src("gate.run_verify_gate"))
+        # Exactly one writer of the failure artifact's `verify_failed` field:
+        # every occurrence in the package is inside record_verify_failure.
+        writer = self.core.core_src("gate.record_verify_failure")
+        total = sum(t.count('"verify_failed"') + t.count('{"verify_failed": true')
+                    for t in self.core.core_texts().values())
+        here = writer.count('"verify_failed"') + writer.count('{"verify_failed": true')
+        self.assertGreaterEqual(here, 1)
+        self.assertEqual(total, here)
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_a_declaration_with_no_checker_refuses_and_names_the_repair(self):
         """v0.7.1. This warned and returned 0 in v0.7.0 — the one fail-open
         path in the feature, and one that contradicted the function's own
@@ -369,26 +401,29 @@ class LoopWiringTest(unittest.TestCase):
         policing it. The prior pin asserted only that a WARN string existed
         and never looked at the return value, so it passed either way.
 
-        Assert the disposition, not the wording."""
-        body = self._fn("run_contracts_gate")
-        missing = body.split('if [[ ! -f "$checker" ]]; then', 1)[1].split("\n  fi", 1)[0]
-        self.assertIn("return 1", missing)
-        self.assertNotIn("return 0", missing)
+        Assert the disposition, not the wording (C1 stage 3B: driven)."""
+        self._declare()
+        r = self._call("gate.run_contracts_gate")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         # Recoverable in one named command — that is what makes refusing safe.
-        self.assertIn("phasekit upgrade", missing)
+        self.assertIn("phasekit upgrade", r.stderr)
         # And it flows through the shared failure capture like every other
         # refusal, so the breaker and the next iteration's recovery apply.
-        self.assertIn("record_verify_failure", missing)
+        rec = self._failed()
+        self.assertIs(rec["verify_failed"], True)
+        self.assertEqual(rec["label"], "contracts")
 
-    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_the_skip_hatch_is_separate_from_verify_skip_and_loud(self):
-        body = self._fn("run_contracts_gate")
-        self.assertIn('if [[ "${PHASEKIT_CONTRACTS_SKIP:-}" == "1" ]]; then', body)
+        self._declare()
+        r = self._call("gate.run_contracts_gate", PHASEKIT_CONTRACTS_SKIP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # The bypass announces itself on stderr; a silent one is a trapdoor.
-        bypass = body.split('if [[ "${PHASEKIT_CONTRACTS_SKIP:-}" == "1" ]]; then', 1)[1]
-        self.assertIn(">&2", bypass[:400])
+        self.assertIn("PHASEKIT_CONTRACTS_SKIP=1", r.stderr)
+        self.assertIsNone(self._failed())
         # VERIFY_SKIP must not be what switches contracts off.
-        self.assertNotIn('"${VERIFY_SKIP:-}"', body)
+        r = self._call("gate.run_contracts_gate", VERIFY_SKIP="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("VERIFY_SKIP", self.core.core_src("gate.run_contracts_gate"))
 
 
 try:

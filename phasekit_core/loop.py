@@ -21,6 +21,7 @@ ported" are absent and say so when they would have run.
 
 import hmac
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -357,6 +358,9 @@ def main(engine_dir, root_dir, argv):
         exit_trap()
 
 
+_LEARNINGS_MARKER_LINE = re.compile(r"^[ \t\n\r\f\v]*<!--[ \t\n\r\f\v]*phasekit:[ \t\n\r\f\v]*learnings[ \t\n\r\f\v]+priority-ordered[ \t\n\r\f\v]*-->[ \t\n\r\f\v]*$")
+
+
 def _body(first, rest):
     if first in ("visual-changes", "verify", "scope", "land"):
         return cli.reentry(first, rest)
@@ -364,8 +368,19 @@ def _body(first, rest):
     learnings = os.path.join(S.ROOT_DIR, "docs/LEARNINGS.md")
     warn_kb = os.environ.get("PHASEKIT_LEARNINGS_WARN_KB", "") or "48"
     if os.path.isfile(learnings) and warn_kb.isdigit():
-        if os.path.getsize(learnings) // 1024 >= int(warn_kb):
-            not_ported("the LEARNINGS size advisory")
+        # the learnings size advisory (8029-8048): one note, the order the
+        # rotation will use (a plain line match, as the bash's grep -E)
+        kb = os.path.getsize(learnings) // 1024
+        if kb >= int(warn_kb):
+            try:
+                with open(learnings, encoding="utf-8", errors="surrogateescape") as fh:
+                    marked = any(_LEARNINGS_MARKER_LINE.match(ln.rstrip("\n")) for ln in fh)
+            except OSError:
+                marked = False
+            if marked:
+                err("run-until-done: note — docs/LEARNINGS.md is %d KB (advisory threshold %s KB). It is priority-ordered: the loop moves its lowest-ranked (bottom) entries, whole, to docs/LEARNINGS-ARCHIVE.md at the next phase landing (budget %d bytes); merging or tightening is welcome, not required." % (kb, warn_kb, refusals.LEARNINGS_BUDGET_BYTES))
+            else:
+                err("run-until-done: note — docs/LEARNINGS.md is %d KB (advisory threshold %s KB). It is chronological: the loop moves its oldest entries, whole, to docs/LEARNINGS-ARCHIVE.md at the next phase landing (budget %d bytes). To keep the most important lessons instead, reorder it most important first and add the line <!-- phasekit: learnings priority-ordered --> to its preamble." % (kb, warn_kb, refusals.LEARNINGS_BUDGET_BYTES))
     docs_size_advisory()
     # --- iteration-mode resolution (8075-8125) ---
     if S.ITERATION_MODE == "light" and not prompt.light_verify_configured():
@@ -455,6 +470,11 @@ def _body(first, rest):
             commit.print_json_summary(S.art("project-complete.json"))
         elif os.path.isfile(S.art("phase-approval.json")):
             commit.print_json_summary(S.art("phase-approval.json"))
+        # ANY-age approval is deliberate at THIS site (v0.12.3 review; bash
+        # 8352-8355): both artifacts stranded together came from one dead
+        # session, so pairing them is the likeliest truth — the wrong-phase
+        # risk the in-loop site guards against does not apply to a tree no new
+        # iteration has touched.
         crc = landing.land_boundary(recover_from, "stranded", 1)
         land_witness("walked", crc)
         if recover.boundary_complete():
