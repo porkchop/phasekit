@@ -8,9 +8,15 @@ record_close_out_sample (5875-5884), run_once (7965-7996), the advisories and
 mode resolution (8029-8278), the recovery block (8273-8390) and the main
 `while` (8392-8848).
 
-C1 stage 1: the turn is the CLI turn of today (`run-phase.sh <prompt-file>`),
-one process per phase as today; the pieces docs/c1/STAGE1.md lists under "Not
-yet ported" are absent and say so when they would have run.
+C1 stage 2: the turn is turn.CliTurnRunner (`run-phase.sh <prompt-file>`, the
+verdict as structured output reconciled with the artifact, `phasekit land`
+served while the turn runs, the completion turn guard); light and maintenance
+modes run (prompt.py); the re-entries are cli.py. Continue-after-landing is
+the loop's own shape, as in the bash: after a landing that is not final the
+same process goes back to the top (pacing, the phase bound's counts for the
+next orientation) and the next turn resumes the run's conversation by id
+(`continue` mode, v0.18.8). The pieces docs/c1/STAGE2.md lists under "Not yet
+ported" are absent and say so when they would have run.
 """
 
 import hmac
@@ -22,7 +28,7 @@ import sys
 import tempfile
 import time
 
-from . import jsonio, journal, gate, branch, commit, recover, landing, ledger, refusals, wrapup
+from . import jsonio, journal, gate, branch, commit, recover, landing, ledger, refusals, wrapup, turn, prompt, cli
 from .ctx import (S, out, err, flush, git, git_ok, git_out, rev, now_s, now_iso, mkdir_p, rm_f, mktemp,
                   newer, read_text, VERDICT_ARTIFACTS)
 from .landing import LoopExit
@@ -34,7 +40,7 @@ def not_ported(name, why=""):
     if name in _NOT_PORTED:
         return
     _NOT_PORTED.add(name)
-    err("run-until-done: C1 stage 1: %s is not yet ported to phasekit_core%s." % (name, (" (" + why + ")") if why else ""))
+    err("run-until-done: C1: %s is not yet ported to phasekit_core%s." % (name, (" (" + why + ")") if why else ""))
 
 
 def land_witness(*words):
@@ -162,23 +168,43 @@ def record_close_out_sample():
     ledger.cost_sample("m", now_s() - t)
 
 
+VERDICT_SOURCES = {"both": 0, "artifact": 0, "output": 0, "none": 0}
+LAST_TURN = {"verdict": None}
+
+
 def run_once(prompt_file, mode, iter_num, retry):
-    """run_once (7965-7996). C1 stage 1: the completion turn guard
-    (completion_guard_start/stop/observe) is not yet ported."""
-    landing.completion_snapshot_drop()
-    env = dict(os.environ)
-    env["CLAUDE_MODE"] = "continue" if mode == "continue" else "new"
-    env["PHASEKIT_ITER"] = str(iter_num)
-    env["PHASEKIT_RETRY_ATTEMPT"] = str(retry)
-    flush()
-    try:
-        rc = subprocess.run([S.RUN_PHASE_SCRIPT, prompt_file], env=env).returncode
-    except OSError as e:
-        err("run-until-done: %s: %s" % (S.RUN_PHASE_SCRIPT, e))
-        rc = 126
-    if rc < 0:
-        rc = 128 - rc
-    return rc
+    """run_once (7965-7996): one model turn through the TurnRunner (design
+    §4.1), under the completion turn guard; the turn's structured verdict is
+    kept for the reconciliation (design §4.2). Returns the exit status."""
+    deadline = int(S.SESSION_DEADLINE) if S.SESSION_DEADLINE else None
+    res = turn.RUNNER.run(prompt_file, mode=mode, iteration=iter_num, retry=retry, deadline=deadline,
+                          schema=turn.schema_path())
+    LAST_TURN["verdict"] = res.verdict
+    return res.rc
+
+
+def reconcile_verdict():
+    """Design §4.2: reconcile this turn's artifact with its structured
+    output (case 3 materialises the artifact) and count the source."""
+    src = turn.reconcile(LAST_TURN["verdict"])
+    VERDICT_SOURCES[src] = VERDICT_SOURCES.get(src, 0) + 1
+    LAST_TURN["verdict"] = None
+    return src
+
+
+def pacing_threshold(floor, elapsed_total, passes_done, p90):
+    """The deadline pacing rule (8432-8449): the next pass — continue-after-
+    landing's next phase included (design §2) — starts only while the time
+    remaining is at least max(floor, 1.2 x the average pass, the ledger's
+    pass P90); the ledger seeds it only after the first pass."""
+    threshold = floor
+    if passes_done > 0:
+        est = elapsed_total * 12 // (passes_done * 10)
+        if est > threshold:
+            threshold = est
+        if p90 != "" and int(p90) > threshold:
+            threshold = int(p90)
+    return threshold
 
 
 def memo_stats_line():
@@ -206,10 +232,10 @@ def memo_stats_line():
 
 
 def exit_trap():
-    """run_until_done_exit_trap (7215-7252). C1 stage 1: the completion turn
-    guard is not yet ported (nothing to stop)."""
+    """run_until_done_exit_trap (7215-7252)."""
     from . import watchdog
     try:
+        turn.completion_guard_stop()
         watchdog.stop()
         wrapup.clear_provisional_handoff_on_exit()
         if S.LOOP_ENV_WRITTEN == 1:
@@ -222,7 +248,8 @@ def exit_trap():
         if S.COST_SESSION_ID:
             ex = "took-control" if S.TOOK_CONTROL == 1 else "yielded"
             watchdog.cost_session_update(S.COST_SESSION_ID, {"exit": ex, "passes": int(S.passes_done or 0),
-                                                             "memo": jsonio.loads(memo) if memo else None})
+                                                             "memo": jsonio.loads(memo) if memo else None,
+                                                             "verdict_sources": dict(VERDICT_SOURCES)})
     finally:
         if S.PK_LOOP_TMP:
             shutil.rmtree(S.PK_LOOP_TMP, ignore_errors=True)
@@ -234,7 +261,7 @@ def _setup_loop_tmp(first_arg):
         S.PK_LOOP_TMP = os.path.realpath(tempfile.mkdtemp(prefix="phasekit-loop."))
     except OSError:
         S.PK_LOOP_TMP = ""
-    if first_arg not in ("verify", "scope") and S.PK_LOOP_TMP:
+    if first_arg not in ("verify", "scope", "land") and S.PK_LOOP_TMP:
         try:
             import shlex
             os.makedirs(os.path.join(S.PK_LOOP_TMP, "bin"), exist_ok=True)
@@ -245,7 +272,7 @@ def _setup_loop_tmp(first_arg):
                 fh.write("engine=%s\n" % shlex.quote(S.ENGINE_DIR))
                 fh.write("next=%s\n" % (shlex.quote(nxt) if nxt else "''"))
                 fh.write('case "${1:-}" in\n')
-                fh.write("  verify|scope|facts|scaffold-reads|contracts|roadmap|hook) ;;\n")
+                fh.write("  verify|scope|land|facts|scaffold-reads|contracts|roadmap|hook) ;;\n")
                 fh.write('  *) if [[ ! -f "$engine/scripts/phasekit-pin.py" && -n "$next" && -x "$next" ]]; then\n')
                 fh.write('       exec "$next" "$@"\n')
                 fh.write("     fi ;;\n")
@@ -268,27 +295,6 @@ def _int_env(name, default, warn=True):
     if warn:
         err("WARN: ignoring non-numeric %s='%s' (%d)" % (name, v, default))
     return default
-
-
-VERDICT_RETRY_PROMPT = """Your previous turn ended without writing a verdict artifact, and this working
-tree has uncommitted changes. The loop cannot commit work that nothing claims,
-so that work is currently stranded.
-
-Note: anything you had running in the background is already dead — the process
-exited when your last turn ended. Do not wait for it and do not restart it now.
-
-Decide what the work in the tree is, and write exactly one artifact:
-
-- artifacts/phase-update.json — you made real progress but the phase is not
-  finished. This commits the work and the loop continues. Almost always right.
-- artifacts/phase-approval.json — the phase is genuinely complete.
-- artifacts/phase-blocked.json — you cannot proceed without external input.
-- artifacts/project-complete.json — the whole project is done.
-
-Inspect the tree first (git status, git diff), then write the artifact. Do not
-start new work.
-The loop owns every commit: never run git commands that write history, refs or the index (commit, add, rm, mv, reset, restore, checkout, switch, stash, merge, rebase, cherry-pick, revert, tag, branch -f/-D, update-ref, worktree, push) — the command guard refuses them. Write your verdict artifact; the loop commits it, verify-gated. To undo an edit of your own, edit the file back (`git show HEAD:<path> > <path>` restores the committed bytes).
-"""
 
 
 def _blocked_exit(header):
@@ -323,18 +329,16 @@ def main(engine_dir, root_dir, argv):
     S.PHASE_BOUND_SESSIONS = _int_env("PHASEKIT_PHASE_BOUND_SESSIONS", 4)
     try:
         _setup_loop_tmp(first)
-        return _body(first)
+        return _body(first, argv[1:])
     except LoopExit as e:
         return e.code
     finally:
         exit_trap()
 
 
-def _body(first):
-    if first in ("visual-changes", "verify", "scope"):
-        # C1-DEVIATION 3: the model-facing re-entries are stage 3.
-        not_ported("`run-until-done.sh %s`" % first, "the model-facing subcommands are stage 3")
-        return 2
+def _body(first, rest):
+    if first in ("visual-changes", "verify", "scope", "land"):
+        return cli.reentry(first, rest)
     iteration = 1
     learnings = os.path.join(S.ROOT_DIR, "docs/LEARNINGS.md")
     warn_kb = os.environ.get("PHASEKIT_LEARNINGS_WARN_KB", "") or "48"
@@ -355,17 +359,34 @@ def _body(first):
                 over.append("docs/%s %d KB" % (b, kb))
         if over:
             err("run-until-done: note — document(s) over the %s KB advisory budget: %s. Every session pays to carry what it reads; a living document states current behaviour and keeps its history in git (docs/QUALITY_GATES.md \"Spec integrity gate\"). Advisory only." % (dkb, "; ".join(over)))
+    # --- iteration-mode resolution (8075-8125) ---
+    if S.ITERATION_MODE == "light" and not prompt.light_verify_configured():
+        out("run-until-done: light mode requested but the verify gate is absent or still the stub (PHASEKIT_VERIFY_CONFIGURED=1 required) — running standard mode instead.")
+        S.ITERATION_MODE = "standard"
+    if S.ITERATION_MODE == "maintenance" and not prompt.light_verify_configured():
+        out("run-until-done: maintenance mode requested but the verify gate is absent or still the stub (PHASEKIT_VERIFY_CONFIGURED=1 required) — running standard mode instead.")
+        S.ITERATION_MODE = "standard"
     if S.ITERATION_MODE not in ("light", "standard", "maintenance"):
         out("run-until-done: PHASEKIT_ITERATION_MODE='%s' is not standard, light or maintenance — running standard mode." % S.ITERATION_MODE)
         S.ITERATION_MODE = "standard"
-    if S.ITERATION_MODE in ("light", "maintenance"):
-        # C1-DEVIATION 3: refused until stage 2 ports the modes (never run as standard).
-        not_ported("%s mode" % S.ITERATION_MODE, "stage 2: compose_light_prompt / compose_maintenance_prompt, the light review and escalation")
-        return 1
-    S.MAX_ITERATIONS = int(os.environ.get("MAX_ITERATIONS", "") or "50")
-    S.VERIFY_MAX_ATTEMPTS = int(os.environ.get("VERIFY_MAX_ATTEMPTS", "") or "3")
-    if os.path.isfile(os.path.join(S.ROOT_DIR, "contracts.yaml")):
-        not_ported("compose_contracts_prompt", "the prompt does not name the declared contracts")
+    if S.ITERATION_MODE == "light":
+        S.MAX_ITERATIONS = int(os.environ.get("MAX_ITERATIONS", "") or "2")
+        S.VERIFY_MAX_ATTEMPTS = int(os.environ.get("VERIFY_MAX_ATTEMPTS", "") or "2")
+        S.PROMPT_FILE = prompt.compose_light_prompt(S.PROMPT_FILE)
+        out("Light execution mode: single collapsed phase, iteration cap %d, verify breaker %d, default-model review before the final commit." % (S.MAX_ITERATIONS, S.VERIFY_MAX_ATTEMPTS))
+    elif S.ITERATION_MODE == "maintenance":
+        S.MAX_ITERATIONS = int(os.environ.get("MAX_ITERATIONS", "") or "50")
+        S.VERIFY_MAX_ATTEMPTS = int(os.environ.get("VERIFY_MAX_ATTEMPTS", "") or "3")
+        S.PROMPT_FILE = prompt.compose_maintenance_prompt(S.PROMPT_FILE)
+        out("Maintenance execution mode: no criteria, the full verify tier at every landing, no additions under a code root, artifacts/lint-baseline.json as the work list.")
+    else:
+        S.MAX_ITERATIONS = int(os.environ.get("MAX_ITERATIONS", "") or "50")
+        S.VERIFY_MAX_ATTEMPTS = int(os.environ.get("VERIFY_MAX_ATTEMPTS", "") or "3")
+    cp = prompt.compose_contracts_prompt(S.PROMPT_FILE)
+    if cp:
+        S.PROMPT_FILE = cp
+        out("Cross-project contracts: this repo declares dependencies — the session prompt names them as authoritative.")
+    light_review_done = 0
     S.ITER_START_MARKER = mktemp()
     bp, br = S.art("phase-blocked.json"), S.art("blocker-resolution.json")
     if os.path.isfile(bp) and os.path.isfile(br) and newer(br, bp):
@@ -484,14 +505,8 @@ def _body(first):
             return 0
         if S.SESSION_DEADLINE:
             remaining = int(S.SESSION_DEADLINE) - now_ts
-            threshold = pacing_floor
-            if passes_done > 0:
-                est = pass_elapsed_total * 12 // (passes_done * 10)
-                if est > threshold:
-                    threshold = est
-                p90 = ledger.cost_p90("pass")
-                if p90 != "" and int(p90) > threshold:
-                    threshold = int(p90)
+            threshold = pacing_threshold(pacing_floor, pass_elapsed_total, passes_done,
+                                         ledger.cost_p90("pass") if passes_done > 0 else "")
             if remaining < threshold:
                 out("deadline pacing: not starting iteration %d (%ds remain, threshold %ds from %d completed passes)" % (iteration, remaining, threshold, passes_done))
                 wrapup.wrapup_commit()
@@ -514,11 +529,22 @@ def _body(first):
         turn_started = now_s()
         mode = "new" if (iteration == 1 and S.CLAUDE_MODE == "new" and retries_used == 0) else "continue"
         rc = run_once(S.PROMPT_FILE, mode, iteration, retries_used)
-        if took_control_this_iteration() or took_control_inferred(turn_started, "build", rc):
+        if took_control_this_iteration() or (not turn.completion_guard_ended_turn(S.ITER_START_MARKER, rc)
+                                             and took_control_inferred(turn_started, "build", rc)):
             S.TOOK_CONTROL = 1
             out("deadline watchdog: took control — the model's turn was ended at the take-control point (claude exited %d); landing what stands, then wrapping up (no CLI retry, no verdict retry)." % rc)
             commit.release_stale_index_lock()
             rc = 0
+        elif turn.completion_guard_ended_turn(S.ITER_START_MARKER, rc):
+            y = jsonio.load(S.art("logs/.completion-yield"))
+            sha = git_out("log", "-1", "--format=%h", "HEAD", "--", "artifacts/project-complete.json")
+            if rc != 0 or (isinstance(y, dict) and y.get("pid") not in (None, "")):
+                out("completion guard: the completion record was committed during the turn (%s) — the iteration is terminal, so the turn was ended there (claude exited %d; v0.18.1); landing it — a write made after that commit is restored at the rest." % (sha, rc))
+                commit.release_stale_index_lock()
+                rc = 0
+            else:
+                out("completion guard: the turn committed the completion record itself (%s) and ended on its own — landing it; a write made after that commit is restored at the rest (v0.18.1)." % sha)
+                record_close_out_sample()
         else:
             record_close_out_sample()
         if rc != 0:
@@ -529,28 +555,56 @@ def _body(first):
             err("Iteration %d: claude exited %d; per-iteration retry budget exhausted." % (iteration, rc))
             return rc
         retries_used = 0
+        # Design §4.2: the artifact and the turn's structured verdict; case 3
+        # materialises the artifact, case 4 is the one re-ask below.
+        reconcile_verdict()
         if (verdict_retry_used == 0 and S.TOOK_CONTROL != 1 and not S.PENDING_COMMIT_RETRY
                 and not (landing.completion_record_claims() and landing.completion_landed_at_head())
                 and not landing.has_verdict_artifact() and git_out("status", "--porcelain")):
             verdict_retry_used = 1
-            err("No verdict artifact and the tree is dirty — asking once for a verdict before giving up.")
+            # Declared retirement (design §1.1): the v0.6.x second prompt and
+            # its witness line; one bounded re-ask by --resume (`continue`)
+            # inside the same conversation. Exit 1 keeps its meaning.
+            err("No verdict (no artifact, no structured verdict) and the tree is dirty — re-asking once, in the same conversation, for the verdict (design 4.2).")
             vp = mktemp()
             with open(vp, "w") as fh:
-                fh.write(VERDICT_RETRY_PROMPT)
+                fh.write(prompt.VERDICT_REASK_PROMPT)
             turn_started = now_s()
             vrc = run_once(vp, "continue", iteration, 0)
             rm_f(vp)
-            if took_control_this_iteration() or took_control_inferred(turn_started, "build", vrc):
+            if took_control_this_iteration() or (not turn.completion_guard_ended_turn(S.ITER_START_MARKER, vrc)
+                                                 and took_control_inferred(turn_started, "build", vrc)):
                 S.TOOK_CONTROL = 1
                 out("deadline watchdog: took control — the verdict request's turn was ended at the take-control point; wrapping up what stands.")
                 commit.release_stale_index_lock()
             if vrc != 0:
                 err("  Verdict request exited %d — continuing to the loop's own handling." % vrc)
+            reconcile_verdict()
 
         ap, pc = S.art("phase-approval.json"), S.art("project-complete.json")
         if landing.completion_record_claims():
             out("Project complete artifact detected:")
             commit.print_json_summary(pc)
+            light_review_skip = 0
+            if (S.ITERATION_MODE == "light" and light_review_done == 0 and landing.completion_blob_at_head()
+                    and jsonio.raw(journal.boundary_get("completion_snapshot", "blob", default="")) == landing.completion_blob_at_head()):
+                landing.completion_residue_settle()
+                if S.SQUASH_TARGET and landing.boundary_tree_clean():
+                    light_review_skip = 1
+                    out("Light mode: the completion record is already committed (%s) and carries the whole tree — the iteration is terminal, so the final review, which precedes the final commit, does not run (v0.18.1)."
+                        % git_out("log", "-1", "--format=%h", "HEAD", "--", "artifacts/project-complete.json"))
+            if S.ITERATION_MODE == "light" and light_review_done == 0 and light_review_skip == 0:
+                light_review_done = 1
+                if prompt.run_light_final_review(run_once, took_control_inferred, turn.completion_guard_ended_turn):
+                    wrapup.wrapup_commit()
+                    out("Run wrapped up (take-control during the light review) — the completion is re-claimed by the next session.")
+                    return 0
+                if not landing.completion_record_claims():
+                    if os.path.isfile(S.art("phase-blocked.json")):
+                        prompt.write_light_escalation("review_blocked", "final review pass rejected the work (phase-blocked.json written)", iteration)
+                    else:
+                        prompt.write_light_escalation("review_not_reconfirmed", "final review pass did not re-confirm completion", iteration)
+                    return 2
             approval_fresh = 1 if (landing.artifact_written_this_iteration(ap) or S.PENDING_COMMIT_RETRY == "phase-approval") else 0
             crc = landing.land_boundary(1, "completion", approval_fresh)
             if recover.boundary_complete():
@@ -558,6 +612,7 @@ def _body(first):
             if crc in (0, 2):
                 out("Run finished successfully.")
                 return 0
+            prompt.maybe_escalate_light_commit(crc, iteration)
             if os.path.isfile(S.art("phase-blocked.json")):
                 _blocked_exit("Final commit blocked; completion not committed:")
             err("Final commit failed verify — re-entering loop to fix before completing.")
@@ -581,6 +636,7 @@ def _body(first):
                     _blocked_exit("Phase blocked; no substantive change to commit:")
                 iteration += 1
                 continue
+            prompt.maybe_escalate_light_commit(crc, iteration)
             S.PENDING_COMMIT_RETRY = "phase-approval" if crc == 1 else ""
             if os.path.isfile(S.art("phase-blocked.json")):
                 _blocked_exit("Phase blocked; no substantive change to commit:")
@@ -594,6 +650,7 @@ def _body(first):
             if crc == 0:
                 iteration += 1
                 continue
+            prompt.maybe_escalate_light_commit(crc, iteration)
             if os.path.isfile(S.art("phase-blocked.json")):
                 _blocked_exit("Phase blocked; no substantive change to commit:")
             iteration += 1
@@ -602,6 +659,9 @@ def _body(first):
         if os.path.isfile(S.art("phase-blocked.json")):
             out("Phase blocked artifact detected:")
             commit.print_json_summary(S.art("phase-blocked.json"))
+            if S.ITERATION_MODE == "light":
+                prompt.write_light_escalation("phase_blocked", "the session wrote phase-blocked.json", iteration)
+                return 2
             out("Stopping because external input is required.")
             return 2
 
@@ -613,6 +673,7 @@ def _body(first):
             if crc in (0, 2) and os.path.isfile(pc) and not recover.artifact_never_landed(pc):
                 out("Run finished successfully.")
                 return 0
+            prompt.maybe_escalate_light_commit(crc, iteration)
             if os.path.isfile(S.art("phase-blocked.json")):
                 _blocked_exit("Final commit blocked; completion not committed:")
             err("Final commit failed verify — re-entering loop to fix before completing.")
@@ -638,4 +699,6 @@ def _body(first):
         return 1
 
     out("Reached MAX_ITERATIONS=%d without project completion." % S.MAX_ITERATIONS)
+    if S.ITERATION_MODE == "light":
+        prompt.write_light_escalation("iteration_cap", "light iteration cap (%d) reached without completion" % S.MAX_ITERATIONS, iteration)
     return 3

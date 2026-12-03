@@ -17,6 +17,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -994,7 +995,13 @@ class StaticPins(unittest.TestCase):
             text = (REPO_ROOT / rel).read_text()
             blocks = re.findall(r"<<'?([A-Z_]+_EOF)'?\n(.*?)\n\1\n", text, re.S)
             corpus[f"{rel} heredocs"] = "\n".join(body for _tag, body in blocks)
-        corpus["run-until-done.sh heredocs"] = corpus["scripts/run-until-done.sh heredocs"]
+        # C1 stage 2: the loop's prompt texts are phasekit_core/prompt.py's
+        # constants (the bash heredocs byte for byte).
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import prompt as _prompt
+        corpus["run-until-done.sh heredocs"] = "\n".join(
+            getattr(_prompt, n) for n in ("LIGHT_OVERRIDES", "MAINTENANCE_OVERRIDES", "LIGHT_REVIEW_PROMPT",
+                                         "_CONTRACTS_HEAD", "_CONTRACTS_TAIL", "VERDICT_REASK_PROMPT"))
         self.assertIn("LIGHT MODE", corpus["run-until-done.sh heredocs"])
         for name, text in corpus.items():
             for banned in ("bash scripts/phasekit.sh", "scripts/phasekit-contracts.py"):

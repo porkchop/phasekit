@@ -937,7 +937,7 @@ class TakeControl(unittest.TestCase):
         self.assertEqual(r.returncode, 0, out)
         self.assertEqual(self.repo.calls(), 1, "the ended turn is not re-invoked\n" + out)
         self.assertNotIn("retrying in continue mode", out)
-        self.assertNotIn("asking once for a verdict", out)
+        self.assertNotIn("re-asking once, in the same conversation, for the verdict", out)
 
 
 STUB_CLAUDE_SILENT_THEN_STUCK = """#!/usr/bin/env bash

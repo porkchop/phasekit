@@ -10,6 +10,9 @@ set -euo pipefail
 # own modules off the import path and writes no bytecode into either tree.
 # PHASEKIT_TRACE=1 traces this shim (docs/EXECUTION_MODES.md) — C1-DEVIATION 7:
 # there is no bash loop body left to trace.
+# The landing witness (PHASEKIT_LAND_NONCE, v0.21.0) is printed by
+# phasekit_core/loop.py; `phasekit land --in-runner` (scripts/enrich-project.py
+# land_witness_supported) reads this file for the name to know the loop has it.
 [[ "${PHASEKIT_TRACE:-}" == "1" ]] && set -x
 ENGINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${PHASEKIT_PROJECT_DIR:-}" ]]; then

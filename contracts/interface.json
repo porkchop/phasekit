@@ -448,6 +448,42 @@
       "semantics": "Space-separated verdict-artifact vocabulary, exported by the loop from its VERDICT_ARTIFACTS array (the single source of truth) so the Stop hook and the dispatcher cannot disagree about what an ending is. Not honoured from the outer environment: the loop assigns it unconditionally."
     },
     {
+      "name": "PHASEKIT_VERDICT_SCHEMA",
+      "kind": "both",
+      "read_by": ["scripts/run-phase.sh"],
+      "set_by": ["scripts/run-until-done.sh"],
+      "default": "unset — run-phase.sh asks for no structured verdict",
+      "container_forwarded": false,
+      "semantics": "C1 (design 4.2). Path of the engine's verdict schema (phasekit_core/verdict-schema.json), set by the loop for every turn; run-phase.sh passes its JSON to the CLI as --json-schema, so the turn's final message is the verdict as structured output as well as the artifact. One object with a `verdict` enum (the six verdict artifacts) and the `artifact` JSON: the API refuses oneOf/anyOf/allOf at a tool schema's top level, so each shape's required key (phase-approval: phase; project-complete: summary; phase-blocked: reason) is checked by the loop. An unreadable schema REFUSES the turn (exit 1); a CLI that does not know --json-schema or --append-system-prompt-file fails the turn loudly (exit 1, one line naming the flag). Ignored by the verify memo's environment comparison."
+    },
+    {
+      "name": "PHASEKIT_VERDICT_OUT",
+      "kind": "both",
+      "read_by": ["scripts/run-phase.sh"],
+      "set_by": ["scripts/run-until-done.sh"],
+      "default": "unset — nothing is captured",
+      "container_forwarded": false,
+      "semantics": "C1 (design 4.2). Where run-phase.sh writes the turn's structured output (the `result` event's structured_output, {verdict, artifact}): artifacts/logs/.turn-verdict.json, removed before every turn. The loop reconciles it with the artifact: both present -> the artifact on disk; artifact only -> the artifact (today's behaviour); output only -> the loop writes the artifact from it (a session-written kind only: phase-approval, phase-update, project-complete, phase-blocked) and lands it; neither on a dirty tree -> one re-ask in the same conversation (--resume), then exit 1 as before. The count of each source rides the session's cost-ledger record as verdict_sources. Ignored by the verify memo's environment comparison."
+    },
+    {
+      "name": "PHASEKIT_LAND_DIR",
+      "kind": "both",
+      "read_by": ["scripts/run-until-done.sh", "scripts/phasekit.sh"],
+      "set_by": ["scripts/run-until-done.sh"],
+      "default": "unset — `phasekit land` outside a turn is refused (exit 2) except --in-runner",
+      "container_forwarded": false,
+      "semantics": "C1 (design 4.3). artifacts/logs/land, set by the loop for every turn: a model's `phasekit land [--tier fast|full]` writes a request there and waits; the LOOP process (not the model's Bash tool) serves it while the turn runs — the same preparation, refusals and staging as `phasekit verify`, then the gate with the loop's rules (footprint restored, the memo recorded on green, phase-verify-failed.json and a breaker attempt on red) — and the verb prints the output and exits 0 green / 1 red / 2 refused or not served / 3 a gate already in progress. The landing's own gate is then a memo hit on the same tree. Ignored by the verify memo's environment comparison."
+    },
+    {
+      "name": "BASH_MAX_TIMEOUT_MS",
+      "kind": "exported",
+      "read_by": ["claude"],
+      "set_by": ["scripts/run-until-done.sh"],
+      "default": "unset — the CLI's own ceiling",
+      "container_forwarded": false,
+      "semantics": "C1 (design 4.3). The Claude CLI's ceiling on one Bash tool call. A `phasekit land` call waits on the project gate inside one tool call, so the loop sets it for a bounded session's turns to the full tier's ceiling — 25 % of the session's bound (the B4 cap) — when that is over 600 s and it is not already set. Ignored by the verify memo's environment comparison."
+    },
+    {
       "name": "PHASEKIT_ARTIFACTS_DIR",
       "kind": "both",
       "read_by": [".claude/hooks/require-verdict.sh"],
@@ -784,7 +820,7 @@
     {
       "name": "phase-approval.json",
       "path": "artifacts/phase-approval.json",
-      "writers": ["session"],
+      "writers": ["session", "scripts/run-until-done.sh"],
       "consumers": ["scripts/run-until-done.sh", "scripts/enrich-project.py", "supervisor"],
       "lifecycle": "durable — committed with the phase, deliberately never deleted by iteration cleanup; v0.18.0: stamped by the loop at landing like project-complete.json (`iteration` written or corrected, `base`); its `deferrals` (entries opened) and `closes` (keys closed) are applied to artifacts/deferrals.json but the approval itself keeps them as written; its landing writes the phase-close evidence artifacts/iterations/<N>/<phase>.json into the same commit; a refused landing leaves it unstaged, never staged; v0.18.2: its landing stamps `plan_paths` (see the planned-paths convention) — the phase's changed paths against the `Planned paths:` its docs/PHASES.md section declares",
       "verdict": true,
@@ -796,7 +832,7 @@
     {
       "name": "phase-update.json",
       "path": "artifacts/phase-update.json",
-      "writers": ["session"],
+      "writers": ["session", "scripts/run-until-done.sh"],
       "consumers": ["scripts/run-until-done.sh", "supervisor"],
       "lifecycle": "committed when produced, deleted at each iteration start",
       "verdict": true,

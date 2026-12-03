@@ -842,6 +842,18 @@ def prepare_verdicts_for_landing():
 
 
 # --- the phase-close evidence -------------------------------------------------------
+def evidence_driver():
+    """evidence_driver (5280-5290): the artifact a landing of the current tree
+    is driven by — an unlanded approval first, else an unlanded completion
+    record that rides — or ""."""
+    ap, pc = S.art("phase-approval.json"), S.art("project-complete.json")
+    if recover.artifact_never_landed(ap):
+        return ap
+    if os.path.isfile(pc) and recover.artifact_never_landed(pc) and landing.completion_record_rides():
+        return pc
+    return ""
+
+
 def evidence_files_enabled():
     """evidence_files_enabled (5292-5310)."""
     v = os.environ.get("PHASEKIT_EVIDENCE_FILES", "")

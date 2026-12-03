@@ -169,7 +169,7 @@ class RoadmapAtCompletion(unittest.TestCase):
         r = repo.run(env={"MAX_ITERATIONS": "3"})
         out = self._out(r)
         self.assertEqual(r.returncode, 0, out)
-        self.assertIn("asking once for a verdict", out)
+        self.assertIn("re-asking once, in the same conversation, for the verdict", out)
         self.assertIn("project-complete.json", repo.git("ls-files", "artifacts"), out)
         self.assertIn("- [x] R175 Built", repo.git("show", "HEAD:docs/ROADMAP.md"))
 

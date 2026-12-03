@@ -29,6 +29,7 @@ Run from the repo root: python3 -m unittest tests.test_post_completion
 
 import importlib.util
 import json
+import sys
 import os
 import subprocess
 import time
@@ -691,41 +692,51 @@ git commit -qm "the retry commits the rest"
 
 
 class StructuralPins(unittest.TestCase):
+    """C1 stage 2: the same facts judged on phasekit_core (turn.py,
+    landing.py, loop.py; docs/c1/STAGE2.md mapping)."""
     SOURCE = H.SOURCE
 
+    @staticmethod
+    def _src(mod, name):
+        import inspect
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import importlib
+        return inspect.getsource(getattr(importlib.import_module("phasekit_core." + mod), name))
+
     def test_every_turn_runs_under_the_guard_and_the_trap_reaps_it(self):
-        fn = H._extract_block(r"^run_once\(\) \{", r"^\}")
+        fn = self._src("turn", "CliTurnRunner")
         self.assertLess(fn.index("completion_snapshot_drop"), fn.index("completion_guard_start"))
-        self.assertLess(fn.index("completion_guard_start"), fn.index("$RUN_PHASE_SCRIPT"))
-        self.assertGreater(fn.rindex("completion_guard_stop"), fn.rindex("$RUN_PHASE_SCRIPT"))
-        trap = H._extract_block(r"^run_until_done_exit_trap\(\) \{", r"^\}")
+        self.assertLess(fn.index("completion_guard_start"), fn.index("S.RUN_PHASE_SCRIPT"))
+        self.assertGreater(fn.rindex("completion_guard_stop"), fn.rindex("S.RUN_PHASE_SCRIPT"))
+        trap = self._src("loop", "exit_trap")
         self.assertIn("completion_guard_stop", trap)
-        self.assertEqual(self.SOURCE.count("\ntrap run_until_done_exit_trap EXIT"), 1)
+        main = self._src("loop", "main")
+        self.assertEqual(main.count("exit_trap()"), 1)
+        self.assertIn("finally:", main)
 
     def test_the_guard_is_detached_and_checks_the_loop_is_alive(self):
-        start = H._extract_block(r"^completion_guard_start\(\) \{", r"^\}")
-        self.assertIn("</dev/null &", start)
+        start = self._src("turn", "completion_guard_start")
+        self.assertIn("os.dup2(nul, 0)", start)
         self.assertIn("completion-guard.log", start)
-        watch = H._extract_block(r"^completion_guard_watch\(\) \{", r"^\}")
-        self.assertIn('kill -0 "$$"', watch)
-        self.assertIn("GIT_OPTIONAL_LOCKS=0", watch, "the guard never takes the index lock")
-        observe = H._extract_block(r"^completion_guard_observe\(\) \{", r"^\}")
-        self.assertIn("kill -TERM", observe)
+        watch = self._src("turn", "completion_guard_watch")
+        self.assertIn("os.kill(parent, 0)", watch)
+        self.assertIn('os.environ["GIT_OPTIONAL_LOCKS"] = "0"', watch, "the guard never takes the index lock")
+        observe = self._src("turn", "completion_guard_observe")
+        self.assertIn("signal.SIGTERM", observe)
         self.assertIn("claude_turn_pid", observe)
         self.assertIn("committed_record_claims", observe)
-        # Round 4: the snapshot is taken on the tree the guard just saw clean
-        # (cheap — a clean tree has no records to stat), THEN the turn is
-        # ended, so every write racing the signal is after the snapshot.
-        self.assertLess(observe.index("_boundary_tree_clean"), observe.index("completion_snapshot_take"))
-        self.assertLess(observe.index("completion_snapshot_take"), observe.index("kill -TERM"))
-        self.assertNotIn("stat -c", observe, "never judged by a file's time")
+        # Round 4: the snapshot is taken on the tree the guard just saw clean,
+        # THEN the turn is ended, so every write racing the signal is after it.
+        self.assertLess(observe.index("boundary_tree_clean"), observe.index("completion_snapshot_take"))
+        self.assertLess(observe.index("completion_snapshot_take"), observe.index("signal.SIGTERM"))
+        self.assertNotIn("st_mtime", observe, "never judged by a file's time")
 
     def test_the_walk_settles_at_step_3_and_before_the_rest_is_proven(self):
-        walk = H._extract_block(r"^_land_boundary\(\) \{", r"^\}")
+        walk = self._src("landing", "_land_boundary")
         self.assertIn("completion_snapshot_ensure", walk)
         self.assertEqual(walk.count("completion_residue_settle"), 3)   # walk start, step 3, the rest
-        rest = walk.index('if [[ "$step" -eq "$BOUNDARY_STEP_RESTED" ]] && boundary_final; then completion_residue_settle')
-        self.assertLess(rest, walk.index('if ! boundary_prove "$step"; then'))
+        rest = walk.index("if step == BOUNDARY_STEP_RESTED and boundary_final():\n            completion_residue_settle()")
+        self.assertLess(rest, walk.index("if not boundary_prove(step):"))
 
     def test_the_contract_declares_the_record_keys_and_the_logs(self):
         m = json.loads(H.MANIFEST.read_text())
