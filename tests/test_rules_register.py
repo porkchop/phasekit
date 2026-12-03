@@ -658,8 +658,10 @@ class SessionsAreTold(unittest.TestCase):
         conv = gates[gates.index("## Review-fix convergence gate"):]
         conv = conv[:conv.index("\n## ", 5)]
         self.assertIn("Every round answers the reuse and rules checks", conv)
-        loop = self._read("scripts/run-until-done.sh")
-        review = loop[loop.index("You are the FINAL REVIEWER"):loop.index("REVIEW_EOF\n  echo")]
+        # C1: the light review's prompt is phasekit_core/prompt.py's constant
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import prompt as core_prompt
+        review = core_prompt.LIGHT_REVIEW_PROMPT
         self.assertIn("already exist elsewhere in the repo", review)
         self.assertIn("docs/project/RULES.md", review)
 

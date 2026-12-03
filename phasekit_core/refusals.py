@@ -104,8 +104,8 @@ def run_tool(tool, argv, stdin_text=None):
     stdout/stderr captured, stdin fed from `stdin_text`. Returns (exit code,
     stdout, stderr). A SystemExit is the exit code (argparse's 2 included);
     any other exception is exit 1 with its traceback on the captured stderr —
-    what the interpreter would have done. Every checker (phasekit-roadmap.py,
-    -rules.py, -spec.py, -lint.py) is import-safe: no module-level work but
+    what the interpreter would have done. Every checker (the roadmap reader,
+    phasekit-rules.py, -spec.py, -lint.py) is import-safe: no module-level work but
     constants; `phasekit-lint.py`'s one module global (_SCAFFOLD_PATHS) is
     reset by each call, and each run loads a fresh module anyway.
     C1-DEVIATION 13: the tool runs under the loop's interpreter flags (`-I -B`:
