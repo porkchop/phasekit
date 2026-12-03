@@ -50,7 +50,7 @@ LAYOUT_MODULES = (
     "test_run_until_done_v060", "test_run_until_done_v066", "test_scaffold_lock",
     "test_scaffold_reads", "test_session_resume", "test_suite_tmpdir", "test_ui_landing",
     "test_verify_in_runner", "test_wrapup_nudge_hook",
-    "test_turn_c1",
+    "test_turn_c1", "test_ui_check",
 )
 
 # The stub run-phase scripts tests write find the project the way the real one
