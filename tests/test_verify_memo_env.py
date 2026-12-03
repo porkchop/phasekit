@@ -10,8 +10,8 @@ environment is not the loop's (CLAUDE_EFFORT)" and was not memoised: in one
 week the loop ran the project gate 358 times and reused a memo once. Nothing
 measured the miss.
 
-Two properties, exercised on the shipped bash (the functions are extracted
-from the loop by their own delimiters, so these break iff the script does):
+Two properties, exercised on the shipped loop (C1: phasekit_core's functions,
+driven in a fresh python):
   (a) a harness-owned name (any CLAUDE_*) is never a difference; a real
       difference (a project variable, a gate switch) still is;
   (b) `memo_stats_line` reports hits, misses and the model's runs as one JSON
@@ -32,24 +32,33 @@ import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOOP_SCRIPT = REPO_ROOT / "scripts" / "run-until-done.sh"
-SOURCE = LOOP_SCRIPT.read_text()
+# C1: the three functions are phasekit_core's (loop.write_loop_env_snapshot,
+# cli.model_env_differences, loop.memo_stats_line); each test runs them in one
+# fresh python, as the bash bodies ran them in one shell.
+CORE = [str(REPO_ROOT / "phasekit_core" / f) for f in ("loop.py", "cli.py", "gate.py")]
+SOURCE = "".join(Path(f).read_text() for f in CORE)
 
-
-def _extract_function(name):
-    lines = SOURCE.splitlines()
-    out, taking = [], False
-    for line in lines:
-        if not taking and re.match(rf"^{re.escape(name)}\(\) \{{", line):
-            taking = True
-        if taking:
-            out.append(line)
-            if line == "}":
-                return "\n".join(out)
-    raise AssertionError(f"could not extract {name}() from the loop")
-
-
-FUNCTIONS = "\n".join(_extract_function(n) for n in
-                      ("write_loop_env_snapshot", "model_env_differences", "memo_stats_line"))
+DRIVER = r"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from phasekit_core.ctx import S
+from phasekit_core import loop, cli
+S.ARTIFACTS_DIR = sys.argv[2]
+def snap():
+    loop.write_loop_env_snapshot()
+def diff(**env):
+    saved = dict(os.environ)
+    os.environ.update(env)
+    try:
+        print(cli.model_env_differences())
+    finally:
+        os.environ.clear(); os.environ.update(saved)
+def stats(hits=0, misses=0):
+    S.MEMO_LOOP_HITS, S.MEMO_LOOP_MISSES = hits, misses
+    line = loop.memo_stats_line()
+    if line:
+        print(line)
+"""
 
 
 class Fixture(unittest.TestCase):
@@ -59,55 +68,52 @@ class Fixture(unittest.TestCase):
         self.artifacts = self.tmp / "artifacts"
         (self.artifacts / "logs").mkdir(parents=True)
 
-    def bash(self, script, env=None):
-        full = f"set -u\nARTIFACTS_DIR={self.artifacts}\n{FUNCTIONS}\n{script}\n"
+    def py(self, steps, env=None):
         run_env = dict(os.environ)
         for k in list(run_env):
             if k.startswith("CLAUDE") or k in ("PHASEKIT_ENV_KEY",):
                 run_env.pop(k)
         run_env.update(env or {})
-        return subprocess.run(["bash", "-c", full], capture_output=True, text=True,
-                              timeout=60, env=run_env)
+        return subprocess.run(["python3", "-B", "-c", DRIVER + "\n" + steps, str(REPO_ROOT), str(self.artifacts)],
+                              capture_output=True, text=True, timeout=60, env=run_env)
 
 
 class HarnessNamesAreNeverADifference(Fixture):
     def test_the_harness_variable_that_defeated_the_memo_is_ignored(self):
         # The loop snapshots its environment; a model's shell then carries
         # CLAUDE_EFFORT (claude 2.1.319) — and must still compare equal.
-        r = self.bash('write_loop_env_snapshot; CLAUDE_EFFORT=high model_env_differences')
+        r = self.py('snap(); diff(CLAUDE_EFFORT="high")')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "")
 
     def test_every_claude_prefixed_name_is_the_harnesss(self):
-        r = self.bash('write_loop_env_snapshot; CLAUDE_SOMETHING_NEW=1 CLAUDE_CODE_ENTRYPOINT=cli '
-                      'CLAUDECODE=1 CLAUDE_PID=4 model_env_differences')
-        self.assertEqual(r.stdout.strip(), "")
+        r = self.py('snap(); diff(CLAUDE_SOMETHING_NEW="1", CLAUDE_CODE_ENTRYPOINT="cli", '
+                    'CLAUDECODE="1", CLAUDE_PID="4")')
+        self.assertEqual(r.stdout.strip(), "", r.stderr)
 
     def test_a_real_difference_is_still_named_never_its_value(self):
-        r = self.bash('write_loop_env_snapshot; '
-                      'SKIP_E2E=1 CLAUDE_EFFORT=high model_env_differences')
-        self.assertEqual(r.stdout.strip(), "SKIP_E2E")
+        r = self.py('snap(); diff(SKIP_E2E="1", CLAUDE_EFFORT="high")')
+        self.assertEqual(r.stdout.strip(), "SKIP_E2E", r.stderr)
         self.assertNotIn("high", r.stdout)
 
     def test_a_changed_value_is_a_difference_too(self):
-        r = self.bash('export PROJECT_FLAG=a; write_loop_env_snapshot; '
-                      'PROJECT_FLAG=b model_env_differences')
-        self.assertEqual(r.stdout.strip(), "PROJECT_FLAG")
+        r = self.py('snap(); diff(PROJECT_FLAG="b")', env={"PROJECT_FLAG": "a"})
+        self.assertEqual(r.stdout.strip(), "PROJECT_FLAG", r.stderr)
 
     def test_no_snapshot_says_so(self):
-        r = self.bash('model_env_differences')
-        self.assertEqual(r.stdout.strip(), "(no loop snapshot)")
+        r = self.py('diff()')
+        self.assertEqual(r.stdout.strip(), "(no loop snapshot)", r.stderr)
 
 
 class MemoStatsLine(Fixture):
     def test_nothing_to_report_prints_nothing(self):
-        r = self.bash('memo_stats_line; echo "rc=$?"')
-        self.assertEqual(r.stdout.strip(), "rc=0")
+        r = self.py('stats(); print("rc=0")')
+        self.assertEqual(r.stdout.strip(), "rc=0", r.stderr)
 
     def test_hits_misses_and_the_models_runs_as_one_object(self):
         (self.artifacts / "logs" / ".memo-model-runs").write_text(
             "reusable\nshown CLAUDE_EFFORT\nreusable\nshown CLAUDE_EFFORT SKIP_E2E\n")
-        r = self.bash('MEMO_LOOP_HITS=3 MEMO_LOOP_MISSES=1 memo_stats_line')
+        r = self.py('stats(hits=3, misses=1)')
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
         self.assertEqual(got, {"schema": 1, "loop_hits": 3, "loop_misses": 1,
@@ -115,35 +121,45 @@ class MemoStatsLine(Fixture):
                                "model_shown_vars": ["CLAUDE_EFFORT", "SKIP_E2E"]})
 
     def test_counters_alone_are_enough(self):
-        got = json.loads(self.bash('MEMO_LOOP_MISSES=2 memo_stats_line').stdout)
+        got = json.loads(self.py('stats(misses=2)').stdout)
         self.assertEqual((got["loop_hits"], got["loop_misses"], got["model_runs"],
                           got["model_shown_vars"]), (0, 2, 0, []))
 
-    def test_garbage_counters_read_as_zero(self):
-        got = json.loads(self.bash('MEMO_LOOP_HITS=abc MEMO_LOOP_MISSES=1 memo_stats_line').stdout)
-        self.assertEqual(got["loop_hits"], 0)
+    # test_garbage_counters_read_as_zero: retired with the bash — the counters
+    # are the loop's own ints (ctx.S), never text a shell could garble.
 
 
 class Wiring(unittest.TestCase):
-    """The counters and the exit line are wired where the gate runs and ends."""
+    """The counters and the exit line are wired where the gate runs and ends
+    (C1: read from phasekit_core — gate.run_verify_gate, cli.phasekit_verify,
+    loop._body, loop.exit_trap)."""
+
+    def _src(self, qual):
+        import importlib
+        import inspect
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        mod, fn = qual.split(".")
+        return inspect.getsource(getattr(importlib.import_module("phasekit_core." + mod), fn))
 
     def test_the_loop_counts_a_hit_where_it_reuses_the_memo(self):
-        i = SOURCE.index("reusing the green verdict recorded for this exact tree")
-        self.assertIn("MEMO_LOOP_HITS=$((", SOURCE[i:i + 600])
+        src = self._src("gate.run_verify_gate")
+        i = src.index("reusing the green verdict recorded for this exact tree")
+        self.assertIn("S.MEMO_LOOP_HITS += 1", src[i:i + 600])
 
     def test_the_loop_counts_a_miss_only_for_its_own_gate_runs(self):
-        self.assertIn('if [[ "${VERIFY_INVOKER:-loop}" != model ]]; '
-                      'then MEMO_LOOP_MISSES=$((', SOURCE)
+        src = self._src("gate.run_verify_gate")
+        i = src.rindex("S.MEMO_LOOP_MISSES += 1")
+        self.assertIn('if S.VERIFY_INVOKER != "model":', src[i - 80:i])
 
     def test_the_model_run_is_tallied_and_the_tally_starts_empty_each_session(self):
-        self.assertIn('>> "$ARTIFACTS_DIR/logs/.memo-model-runs"', SOURCE)
-        self.assertIn('rm -f "$ARTIFACTS_DIR/logs/.memo-model-runs"', SOURCE)
+        self.assertIn('open(S.art("logs/.memo-model-runs"), "a")', self._src("cli.phasekit_verify"))
+        self.assertIn('rm_f(S.art("logs/.memo-model-runs"))', self._src("loop._body"))
 
     def test_the_exit_trap_prints_the_line_and_keeps_it_on_the_cost_sample(self):
-        trap = SOURCE[SOURCE.index("run_until_done_exit_trap() {"):]
-        trap = trap[:trap.index("\n}\n")]
-        self.assertIn('echo "phasekit-memo: $_memo"', trap)
-        self.assertIn("memo: $memo", trap)
+        trap = self._src("loop.exit_trap")
+        self.assertIn('out("phasekit-memo: " + memo)', trap)
+        self.assertIn('"memo": jsonio.loads(memo) if memo else None', trap)
 
 
 class ModelSideProcessNeverPrintsTheLine(unittest.TestCase):

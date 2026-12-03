@@ -152,8 +152,8 @@ def _package_functions():
     queries through its own helper; it is not a commit surface."""
     import ast
     for path in sorted(PACKAGE.glob("*.py")):
-        if path.name == "hooks.py":
-            continue
+        if path.name in ("hooks.py", "runner.py"):
+            continue   # runner.py: the installer's runner harness (C1 stage 3B), not the loop
         for top in ast.parse(path.read_text(encoding="utf-8")).body:
             if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 yield path, top

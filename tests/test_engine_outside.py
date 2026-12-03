@@ -1112,7 +1112,7 @@ class VendoredRunTargetRetired(unittest.TestCase):
     suite's vendored layout — carries no manifest and still runs."""
 
     def setUp(self):
-        from _layout import copy_engine_files
+        from _engine_files import copy_engine_files
         self.tmp = Path(tempfile.mkdtemp(prefix="pk-vendored-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.tree = self.tmp / "tree"

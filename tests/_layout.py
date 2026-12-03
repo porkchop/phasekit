@@ -26,6 +26,8 @@ import shutil
 import stat
 from pathlib import Path
 
+from _engine_files import put_core, copy_engine_files  # noqa: F401  (C1: the package with the shim)
+
 LAYOUT = os.environ.get("PHASEKIT_TEST_LAYOUT", "vendored").strip() or "vendored"
 if LAYOUT not in ("vendored", "pinned"):
     raise RuntimeError(f"PHASEKIT_TEST_LAYOUT={LAYOUT!r}: expected vendored or pinned")
@@ -50,7 +52,7 @@ LAYOUT_MODULES = (
     "test_run_until_done_v060", "test_run_until_done_v066", "test_scaffold_lock",
     "test_scaffold_reads", "test_session_resume", "test_suite_tmpdir", "test_ui_landing",
     "test_verify_in_runner", "test_wrapup_nudge_hook",
-    "test_turn_c1", "test_ui_check",
+    "test_turn_c1",
 )
 
 # The stub run-phase scripts tests write find the project the way the real one
@@ -231,36 +233,6 @@ def require_shfmt(env=None):
     import unittest
     if not shfmt_available(env):
         raise unittest.SkipTest(NEEDS_SHFMT)
-
-
-def put_core(engine, replace=False):
-    """C1 (the core rewrite): the shipped loop `scripts/run-until-done.sh` is a
-    shim over the `phasekit_core` package beside `scripts/` — an engine
-    directory that carries the shim must carry the package too, or the shim
-    dies `No module named 'phasekit_core'`. Every fixture that builds an
-    engine from a file list goes through here (or `copy_engine_files`)."""
-    pkg = Path(engine) / "phasekit_core"
-    if pkg.exists():
-        if not replace:
-            return pkg
-        shutil.rmtree(pkg)
-    shutil.copytree(REPO_ROOT / "phasekit_core", pkg,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    return pkg
-
-
-def copy_engine_files(engine, rels, copy=shutil.copy2):
-    """Copy shipped engine files `rels` (paths relative to the phasekit repo)
-    into the engine directory `engine`, and the package with the loop's shim
-    (`put_core`). For fixtures that build an engine by hand rather than
-    through a `Layout`."""
-    engine = Path(engine)
-    for rel in rels:
-        dest = engine / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        copy(REPO_ROOT / rel, dest)
-    if "scripts/run-until-done.sh" in rels:
-        put_core(engine)
 
 
 def engine_dir_for(root):

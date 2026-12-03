@@ -23,7 +23,7 @@ import textwrap
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
-from _layout import copy_engine_files
+from _engine_files import copy_engine_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_CHECK = REPO_ROOT / "scripts" / "phasekit-ui-check.mjs"

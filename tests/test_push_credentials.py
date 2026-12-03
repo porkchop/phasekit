@@ -396,8 +396,9 @@ class OneRule(unittest.TestCase):
         self.assertIn('"${PUSH_CREDENTIAL_ARGS[@]}"', outside)
 
     def test_the_rule_mirrors_the_loops_push_condition(self):
-        loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        self.assertIn('if [[ "${AUTO_PUSH:-}" != "1" ]]; then', loop)
+        # C1: the loop's push is phasekit_core/branch.py auto_push_if_enabled
+        loop = (REPO_ROOT / "phasekit_core" / "branch.py").read_text()
+        self.assertIn('if os.environ.get("AUTO_PUSH", "") != "1":', loop)
         self.assertIn('if [[ "${AUTO_PUSH:-}" != "1" ]]; then', PUSH_FN)
         self.assertEqual(L.AUTO_PUSH_ON, "1")
 

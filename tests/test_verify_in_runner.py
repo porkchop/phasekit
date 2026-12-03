@@ -435,7 +435,13 @@ class TheFastTierIsMeasuredOnACompletedTree(Fixture):
                            cwd=str(self.project), capture_output=True, text=True,
                            env=self.env())
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("FULL tier", r.stderr)
+        if PINNED:
+            self.assertIn("FULL tier", r.stderr)
+        else:
+            # C1 (D-C1-2): an installed vendored project is no longer a run
+            # target — its loop (and its `verify` re-entry) refuses first, still
+            # exit 2 and still no gate run (test_engine_outside.VendoredRunTargetRetired)
+            self.assertIn("`phasekit migrate --pin <tag>`", r.stderr)
         self.assertEqual(self.runs(), [])
 
     def test_a_one_shot_command_takes_no_tier(self):
