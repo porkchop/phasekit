@@ -139,6 +139,14 @@ class Layout:
             dest.write_text(content)
         if executable:
             os.chmod(dest, 0o755)
+        if rel == "scripts/run-until-done.sh" and src is not None:
+            # C1 (the core rewrite): the shipped loop is a shim over the
+            # phasekit_core package beside scripts/ — the engine carries both.
+            pkg = self.engine / "phasekit_core"
+            if pkg.exists():
+                shutil.rmtree(pkg)
+            shutil.copytree(REPO_ROOT / "phasekit_core", pkg,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         return dest
 
     def remove(self, rel):

@@ -575,6 +575,64 @@ generation:
 # re-installed *into* the scaffold; the class describes their downstream
 # behavior. (M9 §A clarification.)
 files:
+
+  # --- C1 (the core rewrite): the loop as a Python package, beside scripts/ in
+  # the engine; scripts/run-until-done.sh is its shim. Ships with the loop
+  # (ALWAYS_INSTALLED_FILE_PATHS). One entry per module: the self-check
+  # classifies tracked paths exactly, it has no package glob. ---
+  phasekit_core/__init__.py:
+    ownership: scaffold
+
+  phasekit_core/__main__.py:
+    ownership: scaffold
+
+  phasekit_core/branch.py:
+    ownership: scaffold
+
+  phasekit_core/commit.py:
+    ownership: scaffold
+
+  phasekit_core/ctx.py:
+    ownership: scaffold
+
+  phasekit_core/gate.py:
+    ownership: scaffold
+
+  phasekit_core/journal.py:
+    ownership: scaffold
+
+  phasekit_core/jsonio.py:
+    ownership: scaffold
+
+  phasekit_core/landing.py:
+    ownership: scaffold
+
+  phasekit_core/ledger.py:
+    ownership: scaffold
+
+  phasekit_core/loop.py:
+    ownership: scaffold
+
+  phasekit_core/plan.py:
+    ownership: scaffold
+
+  phasekit_core/recover.py:
+    ownership: scaffold
+
+  phasekit_core/refusals.py:
+    ownership: scaffold
+
+  phasekit_core/watchdog.py:
+    ownership: scaffold
+
+  phasekit_core/wrapup.py:
+    ownership: scaffold
+
+  docs/c1/STAGE1.md:
+    ownership: scaffold-internal
+    # the C1 stage 1 porting record: ported/not-yet-ported, the white-box
+    # test mapping, the deviations. Engine-side only.
+
   # --- the engine outside the repository (v0.19.0): engine-only, never
   # installed into a project (a pinned project runs them from the engine
   # store; a vendored one keeps its vendored scripts) ---
