@@ -1,0 +1,235 @@
+# C1 stage 4: the review fixes and the stage-4 leftovers
+
+Design: foundry-meta `designs/DESIGN-phasekit-core-rewrite.md` §5.2 "Review corrections" (binding), §4.3, §5,
+§5.1. The spec is the triage of the three fresh-context reviews of stages 1-3 (foundry-meta
+`reviews/PROGRAMME-2026-11-08-audit.md`, entry 2026-12-03 10:05Z: findings T1-T8, G1-G6, L1-L6). Branch `c1-core`
+from 6a78405. Nothing here is released before stage 5.
+
+## The fix table
+
+| Finding | Verdict | Commit | Regression test |
+|---|---|---|---|
+| T1 BLOCKER — served gate restored the live model's edits | FIX | 96201c0 | `test_turn_c1.ReviewTurnFixes.test_edits_made_while_a_served_gate_runs_survive_and_land` (the reviewer's live-writer reproduction: the file written during the gate survives, the landing commit carries it and the `notes.md` edit, no "WROTE TO THE TREE" line, the landing ran its own gate), `…test_a_served_gate_never_journals_restores_or_latches` (invoker `land` vs `loop` side by side), `…test_the_rules_name_phasekit_land_and_an_explicit_tool_timeout` |
+| T2 MAJOR — a red served gate set `LAST_GATE_RED` | FIX | 96201c0 | `…test_a_served_gate_never_journals_restores_or_latches` (`last_gate_red` 0 for `land`, 1 for `loop`) |
+| T3 MAJOR — the credential scrub is not a boundary | DECLINE | — | recorded below |
+| T4 MAJOR — a stale `busy` refused the next session's `land` | FIX | 96201c0 | `…test_a_stale_busy_marker_never_refuses_the_next_sessions_land`, `…test_a_live_busy_of_this_turn_still_refuses` |
+| T5 MINOR — the breaker tripped mid-turn | FIX | 96201c0 | `…test_a_spent_breaker_blocks_at_turn_end_never_mid_turn` |
+| T6 MINOR — served gates tallied as the loop's | FIX | 96201c0 | `…test_served_gates_are_tallied_apart_from_the_loops`; `test_verify_memo_env` (2 pins updated, declared) |
+| T7 MINOR — no line / count when the output names the other of two artifacts | FIX | 96201c0 | `…test_a_verdict_naming_the_other_of_two_artifacts_is_said_and_counted` |
+| T8 MINOR — `PHASEKIT_LAND_TIMEOUT_SECONDS` named one default for two verbs | FIX | 96201c0 | contract text (surgical); `test_interface_manifest`, `test_declared_contract` green |
+| G1 BLOCKER — brace expansion | FIX | c8b8e34 | `test_hook_corpus.ReviewGuard` (REVIEW_GUARD G1 rows) |
+| G2 BLOCKER — `trap` action | FIX | c8b8e34 | `test_hook_corpus.ReviewGuard` (G2 rows) |
+| G3 MAJOR — wrappers not unwrapped | FIX | c8b8e34 | `test_hook_corpus.ReviewGuard` (G3 rows) |
+| G4 MAJOR — `.git` writes by non-git tools | FIX | c8b8e34 | `test_hook_corpus.ReviewGuard` (G4 rows) |
+| G5 MAJOR — `cd $OLDPWD` dropped the cwd | FIX | c8b8e34 | `test_hook_corpus.ReviewGuard` (G5 rows) |
+| G6 MINOR — script files / interpreter bodies | DECLINE | — | recorded below |
+| L1 MAJOR — SIGTERM skipped the exit trap | FIX | 95872cd | `test_boundary_state.ReviewLandingFixes.test_a_terminated_loop_runs_its_exit_trap` (the reviewer's `sigterm_exp.py`: rc 143, no `.loop-env`, no leaked `phasekit-loop.*`, the watchdog and the guard reaped), `…test_the_forked_children_reset_term_to_the_default` |
+| L2 MINOR — `Infinity` written | FIX | 95872cd | `…test_an_out_of_range_number_is_never_written_as_infinity`, `…test_an_approval_with_an_out_of_range_number_is_left_as_written` |
+| L3 MINOR — non-UTF-8 paths crashed the print | FIX | 95872cd | `…test_a_latin1_name_prints_under_a_strict_utf8_locale` (`LANG=en_US.UTF-8`, `-I`) |
+| L4 MINOR — `NOW` only top-level | FIX | 95872cd | `…test_now_is_filled_in_at_any_depth` |
+| L5 MINOR — `null` printed for an unparsable artifact | FIX | 95872cd | `…test_an_unparsable_artifact_prints_a_parse_error`, `…test_the_call_sites_keep_the_bash_control_flow`, `…test_an_unparsable_approval_stops_the_loop_as_set_e_did` |
+| L6 MINOR — `deferrals: false` WARNed | FIX | 95872cd | `…test_a_false_deferrals_field_is_silent_like_null` |
+
+### Turn / loop — what each fix is
+
+- **T1 + T2 (design §5.2: the served gate is report-only).** `gate.run_verify_gate` keys every footprint/latch
+  decision on the invoker: `loop` (the landing, no model alive) keeps snapshot → `gate_pending` → restore → red →
+  settle and the `LAST_GATE_RED` latch; `land` (the loop serving the model's `phasekit land`) records no
+  `gate_pending`, restores nothing and never touches `LAST_GATE_RED`; `model` is unchanged. A served gate whose
+  tree changed while it ran prints one line naming the paths ("the tree changed while the gate ran — …; not
+  restored: the model may be writing. This verdict is not reused; the landing's gate judges the tree as it is
+  then.") and is judged by the gate's exit status alone; its verdict (green or red) is **not memoised** — the
+  landing's own gate judges that tree, footprint included. *Reading of the spec:* "behaves as `model` for the
+  footprint" + "no WROTE TO THE TREE line" together mean the footprint is reported but not attributed to the
+  gate: with a live writer the two cannot be told apart, and `model`'s "the gate WROTE TO THE TREE … red" line
+  would have been the reviewer's false red. The rules (CONTINUE_PROMPT.txt close-out step 3) now name
+  `phasekit land` and tell the model to pass the Bash tool an EXPLICIT `timeout` of at least
+  `BASH_MAX_TIMEOUT_MS` (else the 600000 ms maximum), never the 120000 ms default; `BASH_MAX_TIMEOUT_MS` stays.
+  `phasekit verify` stays named as the outside-a-turn form.
+- **T4.** Every turn serves under a fresh nonce (`<pid>.<ns>`, in `serving` as `"<pid> <nonce>"`); requests are
+  `req-<nonce>-<pid>-<ms>.json`, `busy` holds the nonce. `land_serving(True)` removes a `busy` whose nonce is not
+  this turn's and every `req-*`/`resp-*` not of this nonce; `land_serve_pending` drops a request of another
+  nonce unserved; the client treats a `busy` of another nonce as stale and gives up when the serving nonce
+  changes under its request.
+- **T5.** A red served gate counts the attempt (`phase-verify-failed.json`, "attempt N/3" in the land output);
+  at the limit it says "the loop writes phase-blocked.json when this turn ends" and `S.LAND_BREAKER` holds it;
+  `loop.run_once` calls `gate.land_breaker_at_turn_end()` after every turn, which writes the breaker's
+  `phase-blocked.json` (the same record `record_verify_failure` writes, now `write_breaker_blocked`) unless a
+  later green land cleared the failure record. Observed: if the model then writes a `phase-update`, the loop's
+  own landing gate runs once more on the red tree (attempt 4) before the loop stops with exit 2 — the bash shape
+  for a landing on a spent breaker; nothing lands.
+- **T6.** `S.MEMO_LAND_HITS/MISSES` beside `MEMO_LOOP_*`; the `phasekit-memo:` line gains `land_hits`,
+  `land_misses` after the existing keys (printed when any count, these included, is non-zero); a served gate's
+  duration is the cost sample `l_<tier>` (its prior is the loop gate's `g_<tier>` value), never `g_<tier>`.
+  `../foundry-orchestrator` was not read (not available to this session): the contract's `session-cost-lines`
+  convention is the reference; every existing key keeps its name, place and meaning.
+- **T7.** `turn.reconcile`: the kind the loop acts on is the first written-this-turn artifact in the loop body's
+  order (`project-complete`, `phase-approval`, `phase-update`, `phase-blocked`); when the structured output names
+  another kind (including the other of two artifacts on disk) one stderr line names both and "the loop acts on
+  X", and `verdict_sources.disagree` (additive key, 0 by default) counts it.
+- **T8.** Contract text only (below).
+
+### Guard — what each fix is (`phasekit_core/hooks.py`)
+
+- **G1.** `word()` tracks, per character, whether it is unquoted and unescaped; a word holding a brace
+  expression bash would expand (`{a,b}` with a top-level comma, `{x..y[..n]}` numeric or letter) is `brace` and
+  NOT a plain literal. When every part is literal text the guard also expands it as bash does (nested,
+  sequences, zero padding, an unquoted empty alternative dropped; capped at 256 words) and judges the argv that
+  runs — so `{rm,-rf,.git}` and `{git,reset,--hard}` are named as destructive in EVERY session. Under the loop a
+  brace in the command word, a git subcommand/option/`-c` value/argument of a writing subcommand, or a
+  recursive `rm` target is refused naming the cause ("… holds a brace expansion ({a,b} or {a..b}) the shell
+  expands at run time; the guard cannot judge what runs"). Quoted (`'{a,b}'`, `"{a,b}"`) and escaped braces stay
+  text; `echo {1..3}`, `mkdir -p src/{a,b}`, `cp f{,.bak}`, `rm -f {a,b}.tmp` stay allowed; assignment values
+  are never brace-expanded (bash does not).
+- **G2.** `trap [--] ACTION SIGNAL…`: the action is parsed as a body and every command in it judged (`trap -p/-l`,
+  a reset `-`, an ignore `''` and a lone signal run nothing); a non-literal action is refused under the loop.
+- **G3.** `unwrap` strips `exec -a NAME` (the next word runs), `unshare` (its options; `-w/--wd` moves the cwd,
+  `-R/--root` makes it unknown), `doas`, `run0`, `systemd-run` (cwd unknown), `chroot DIR` (cwd unknown),
+  `busybox`/`toybox` (the applet runs: `busybox sh -c …` reaches the shell rule). `watch` (without `-x`),
+  `parallel` (the command words up to `:::`, or each input when there are none) and `ssh [opts] host CMD…` hand
+  their words to a shell: they become `sh -c "<words joined>"` (as those tools do), so the body rule judges them;
+  `watch -x` is an argv; a bare `ssh host` judges nothing. An unknown cwd makes a git write refused (the rule's
+  existing `cdir is None` arm).
+- **G4.** Under the loop, a write whose target resolves into this repository's git dir (the guard's existing
+  `protected()` set: `--absolute-git-dir`, the common dir, `<top>/.git`) or IS `<top>/.git` is refused as the
+  loop rule ("`<what>` writes this repository's history, refs or index"): every redirection `>`, `>>`, `>|`,
+  `<>`, `&>`, `&>>` on any statement (compound commands and subshells included), and the WRITTEN file arguments
+  of `tee`, `cp`/`ln`/`install` (the destination or `-t`), `mv` (every operand), `dd of=`, `sed -i`,
+  `truncate`, `chmod`/`chown`/`chgrp` (after the mode/owner), `rsync` (the destination), `install -d`. Reads
+  (`cat .git/HEAD`, `ls .git`, `cp .git/HEAD /tmp/x`, `< .git/HEAD`) and `touch` stay allowed; another
+  repository's `.git` is not this repository's (as `git -C other commit` is allowed). With the cwd unknown, a
+  relative path with a `.git` component is refused.
+- **G5.** `cd $OLDPWD`, `cd "$OLDPWD"`, `cd ${OLDPWD}` set the walk's cwd to its OLDPWD, exactly like `cd -`
+  (before, `expandvars` read the HOOK's own OLDPWD).
+
+### Landing core — what each fix is
+
+- **L1.** `loop.main` installs a SIGTERM handler that raises `LoopTerm` (a `BaseException`, so no `except
+  Exception` port of a `|| true` can swallow it; main returns 143) and `exit_trap()` runs; a second TERM during
+  the trap is ignored. The watchdog's forked child resets TERM to `SIG_DFL` (the completion guard already did).
+  The reviewer's experiment after the fix: rc 143, `.loop-env` gone, no leaked loop tmp dir, no child left.
+- **L2.** `jsonio.dumps` passes `allow_nan=False`; `jsonio.write` builds the text before opening the file (a
+  refused value leaves the file as it was, never truncated); the writers' failure paths take the `ValueError`:
+  `rewrite_json_keeping_mtime` (the record stays as written), the deferral ledger (one WARN, not updated), the
+  output materialisation, the baton note, the synthesized completion record; the journal and the cost ledger
+  already caught it (the cost ledger's WARN). `dumps_c` (comparisons and printed lines) is unchanged.
+- **L3.** `__main__.entry` reconfigures stdout and stderr with `errors="surrogateescape"`.
+- **L4.** `journal.set_fields` substitutes `NOW` at any depth of a value (dicts and lists).
+- **L5.** `commit.print_json_summary` prints every value as `jq -r .` did and, at a value it cannot parse, jq's
+  line `jq: parse error: <msg> at line L, column C` on stderr and returns False. Control flow as the bash had it
+  (395cd98 427-430, 8340-8350): the recovery print (`|| true`, 8348/8350) and `commit_pending_approval_first`
+  (called `|| rc=$?`, so `set -e` is off inside it) continue; every other call site (the blocked exits 8375,
+  8688, 8733, 8754, 8777, 8813 through `_blocked_exit`, and 8598, 8709, 8765, 8786) ran under `set -e`, so the loop
+  now exits with jq's status there (`exit_on_error=True`, `JQ_PARSE_RC = 5`).
+- **L6.** `normalize_deferral_keys` returns silently for `deferrals: false` (jq's `//` folds false like null).
+
+## The two declines
+
+- **T3 — the credential scrub is hygiene, not a boundary (DECLINE-WITH-RECORD).** The reviewer demonstrated that
+  the model's shell (same uid as the loop) reads the loop's environment at `/proc/<loop pid>/environ` —
+  `GH_TOKEN`/`GITHUB_TOKEN` included — and that the SSH agent socket is bind-mounted at the fixed path
+  `/ssh-agent`, so `SSH_AUTH_SOCK=/ssh-agent git push` needs no inherited variable. Not worse than 395cd98
+  (which forwarded all three to the model). The backstops against a push are the command guard (on a syntax tree
+  since stage 3, widened here) and the push-protected target branch on the remote; a real boundary needs a
+  second uid inside the container — a v1.x design (design §5.2, D-C1-6's second half restated). No code change.
+- **G6 — script files and interpreter bodies (DECLINE-WITH-RECORD).** `bash s.sh`, `source`/`.`, `curl … | sh`,
+  `python3 -c`, `node -e`, `perl -e`, `make`, `npm run` run code the guard cannot see from the command line; they
+  are the guard's stated scope boundary (design §5.2), not fixable at this layer. Still ALLOWED, with record (the
+  reviewer's probes `b1.txt`/`b2.txt` re-run on this tip give the same answers for them).
+
+## The corpus
+
+- **Old answers: unchanged, all 411** — `BashCorpus` (264 refused / 147 allowed, byte for byte against the bash
+  guard's lines), `DeclaredChanges` (5) and `Row1300` (23 + neighbours) pass unmodified. **No old answer changed**:
+  no corpus command carries an unquoted brace sequence, a `trap`, one of the new wrappers in a judged position,
+  a `.git` write by a non-git tool or `cd $OLDPWD` (the one corpus `ssh` row — `ssh host bash <<EOF … EOF`
+  under the loop — stays allowed: the remote command `bash` runs nothing, the heredoc is remote).
+- **New probes: `REVIEW_GUARD`, 102 rows — 68 refused, 34 allowed** (`test_hook_corpus.ReviewGuard`): every probe
+  the triage lists (`{git,commit,-m,x}`, `{git,reset,--hard}`, `{rm,-rf,.git}`, `git {push,}`, `git {co,mm}it`,
+  `trap 'git commit -m x' EXIT`, `trap 'echo bye' EXIT`, the eleven wrappers, the nine `.git`-write shapes, the
+  reads, `cd $OLDPWD`) in both directions, interactive rows where a destructive pattern is involved, and the
+  ordinary neighbours. The reviewer's 50 ordinary-work probes (`ord.txt`) re-run: all allowed.
+- Interactive behaviour changed only where a destructive pattern is involved: a brace word that expands to one is
+  now named (`{rm,-rf,.git}`, `{git,reset,--hard}`, `git push {--force,origin}`), and wrappers now reach a
+  destructive command (`ssh host 'git reset --hard'`, `busybox rm -rf .git`). Every loop-only rule (G1 non-literal,
+  G2's non-literal action, G4) is loop-only.
+
+## Contract edits (`contracts/interface.json`, surgical text edits)
+
+- `PHASEKIT_LAND_DIR` semantics: the served gate is report-only (footprint reported, never restored; a moved tree
+  neither judged nor memoised; no `gate_pending`, no wrap-up latch; the block at turn end).
+- `PHASEKIT_LAND_TIMEOUT_SECONDS` (T8): `default` and `semantics` name both defaults — the in-turn client's wait
+  3600 s, and `phasekit land --in-runner`'s docker bound (its `--timeout`, default 1800 s, `runner.py
+  LAND_TIMEOUT_DEFAULT`), which never reads this variable.
+- `session-cost-lines` (4): the memo line's additive keys `land_hits`, `land_misses`; the `l_<tier>` samples.
+- `PHASEKIT_VERDICT_OUT` semantics: `verdict_sources`'s additive key `disagree`.
+- `exit_codes[".claude/hooks/require-verdict.sh"].retired`: the file is removed (below).
+
+No name added or removed; 103 env names as at 6a78405.
+
+## The stage-4 leftovers
+
+- **`phasekit_core/` out of `ALWAYS_INSTALLED_FILE_PATHS`** (design §5.2): a vendored install no longer ships the
+  package (the core refuses to run a vendored project, D-C1-2). The 25 registry entries in
+  `capabilities/project-capabilities.yaml` stay (their comment says why). The `C1 stage 4:` skip in
+  `tests/test_downstream_lint.py` is **retired**: its fact is settled (no downstream ruff config lints the package)
+  and the test now pins that the package stays out of the downstream install
+  (`test_the_core_package_is_not_installed_downstream`). `enrich-project.py --self-check`: green.
+- **`require-verdict.sh` DROPPED** with its installer fixtures re-pointed: `test_upgrade_gate` (`REINSTALLED`),
+  `test_upgrade_commits`, `test_scaffold_lock` aged/re-added `.claude/hooks/require-verdict.sh` as "a scaffold
+  hook the upgrade reinstalls"; they now use `.claude/hooks/wrapup-nudge.sh` — the same class (a scaffold hook
+  shim), so every assertion is unchanged in what it asserts. Removed from the capabilities profile
+  (`include_hooks`) and registry; `phasekit-pin.py ENGINE_HOOKS` keeps the name (a migrate still strips old
+  wiring); the plugin still dispatches the name to a no-op (`hooks.RETIRED_HOOKS`). `test_require_verdict_hook`:
+  `TheFileIsANoOp` → `TheFileIsGone` (the engine does not carry it, the installer does not install it, a migrate
+  strips old wiring); `test_interface_manifest`'s two exit-code pins skip a retired file the engine no longer
+  carries and assert the `retired` text says so. `test_scaffold_reads` keeps the path as DATA (a planted string).
+- **Docs:** `docs/EXECUTION_MODES.md` "The Stop hook, and its off switch" replaced by "The verdict is the turn's
+  structured output" and a new "The gate inside the turn: `phasekit land`"; `README.md` (the hooks paragraph, the
+  tree listing, the CLI block names the in-turn `phasekit land`), `docs/INSTALL_LIFECYCLE.md` (the plugin's hook
+  set, the migrate strip list), `docs/QUALITY_GATES.md` (the close-out paragraph names `phasekit land`).
+  `grep -rn "STOP_BLOCK\|Stop hook\|stop-hook" docs README.md CONTINUE_PROMPT.txt` finds only `docs/c1/` records
+  and the retirement notes. `phasekit land` is documented where the model reads: the operating rules
+  (CONTINUE_PROMPT.txt close-out step 3).
+
+## Size
+
+`wc -l phasekit_core/*.py`: **11,619** (6a78405: 11,062; +557 — the guard's brace/trap/wrapper/.git-write rules are most of it). Code-only (blank, comment and docstring lines
+excluded; the same counter gives 8,681 at 6a78405): **9,087** (+406).
+
+## Verification
+
+Host, `PHASEKIT_SHFMT` = the v3.15.0 amd64 release binary.
+
+- The gate modules (`test_boundary_state test_turn_c1 test_hook_corpus test_guard_scope test_loop_owns_commits
+  test_engine_outside test_deadline_watchdog test_land_in_runner test_verify_in_runner test_ui_check`):
+  vendored `Ran 503 tests — OK (skipped=28)`; pinned `Ran 503 tests — OK (skipped=28)`.
+- The modules the leftovers touch (`test_interface_manifest test_require_verdict_hook test_declared_contract
+  test_upgrade_gate test_upgrade_commits test_scaffold_lock test_scaffold_reads test_installer test_m9_manifest
+  test_docs_current_practice test_engine_outside`): `Ran 316 tests — OK`.
+- **The whole suite, once** (`python3 -m unittest discover -s tests -p 'test_*.py'`): `Ran 1939 tests in
+  1220.292s` — **`OK (skipped=28)`** (6a78405: 1,923, skipped=29; +16 new tests net of the retired
+  `TheFileIsANoOp` class; the one `C1 stage 4:` skip is gone: 28 = 19 stage-1 bash-text twins + 9 BROWSER tier).
+- `bash -n` on `scripts/run-until-done.sh`, `scripts/run-phase.sh`, `plugin/hooks/run-hook.sh`: OK (no shell
+  script was edited; one, `require-verdict.sh`, was deleted). `python3 scripts/enrich-project.py --self-check`:
+  green.
+- Not run here: the runner image / `verify-in-container.sh`, CI (no push).
+
+Commit note: the `require-verdict.sh` deletion was staged early and rode in the docs commit 852e98c; the rest of
+the drop (capabilities, contract text, fixtures) is a2795cb.
+
+## Remaining (stage 5)
+
+- **Aaron's size answer (A/B/C)** before the release prep (design: parity core vs the 3,500 target).
+- **Review of this session's diff** (cross-agent, fresh context) — the guard widening and the served-gate
+  semantics especially (the "moved tree is not judged" reading of T1).
+- **The release commit story:** the contract parity diff 395cd98 → tip entry by entry (the four declared
+  retirements + the added names) for the release record's consumer table (design §7); `enrich-project.py`'s
+  installer half stays for v1.0.0 (design §5.2), `legacy/` is v1.1.
+- **The orchestrator's contract test** (`test_phasekit_interface_contract.py`) against this engine's contract,
+  including the additive memo keys and `verdict_sources.disagree`.
+- **`code-metrics.py` AFTER record**; the runner image rebuilt and `verify-in-container.sh` green (the shfmt pin,
+  `tests.test_hook_corpus` in the image); CI green with the shfmt step (no push from this session).
+- **Tag v1.0.0, the bed run, the pilot** (design §9); the pilot week counts guard refusals by reason.
+- Open question carried: `JQ_PARSE_RC = 5` is jq 1.7+/1.8's parse-error status (this host: jq 1.8.1 → 5); jq 1.6
+  exited 2. The image pins jq 1.7.1 — confirm 5 in the image during the image rebuild.
