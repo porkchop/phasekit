@@ -543,6 +543,19 @@ def unwrap(words, env):
             words = words[skip_opts(words, 1, ("-w", "-E", "--timeout", "--conflict-exit-code")) + 1:]; continue
         if b == "xargs":
             env["__XARGS__"] = "1"
+            for k, a in enumerate(words[1:], 1):     # session 7: the -I/-i/--replace placeholder
+                if a == "-I" and k + 1 < len(words):
+                    env["__XARGS_REPL__"] = str(words[k + 1])
+                elif a.startswith("-I") and len(a) > 2:
+                    env["__XARGS_REPL__"] = a[2:]
+                elif a == "-i" or a == "--replace":
+                    env["__XARGS_REPL__"] = "{}"
+                elif a.startswith("--replace="):
+                    env["__XARGS_REPL__"] = a.split("=", 1)[1]
+                elif a.startswith("-i") and len(a) > 2:
+                    env["__XARGS_REPL__"] = a[2:]
+                elif not a.startswith("-"):
+                    break
             words = words[skip_opts(words, 1, ("-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E", "--max-args",
                                                "--max-procs", "--delimiter", "--arg-file")):]; continue
         break
@@ -550,6 +563,8 @@ def unwrap(words, env):
 
 
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+GIT_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+GIT_CONFIG_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
 # NEW (C1 stage 4, review G3): the wrappers' options that take an argument.
 UNSHARE_OPT_ARG = ("-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "--map-user",
@@ -784,12 +799,15 @@ class State:
         # (`d=.git;`, `D=$PWD;`) — name → value, or None when the value is not
         # one the walk can name. Read by resolve_vars (cd and redirect targets).
         self.vars = dict(vars_ or {})
+        self.git_config_env = False     # session 7: an `export GIT_CONFIG_*=…` in this command
 
     def child(self, cwd=None, unknown=False):
         """A subshell's state; `unknown` (C1 stage 4, G3): its cwd is not one
         the walk can name (chroot, systemd-run, ssh's remote shell)."""
-        return State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases,
-                     self.vars, None if unknown else self.oldpwd)
+        c = State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases,
+                  self.vars, None if unknown else self.oldpwd)
+        c.git_config_env = self.git_config_env
+        return c
 
     def save(self):
         return (self.cwd, self.oldpwd, list(self.dirs), dict(self.vars))
@@ -798,16 +816,21 @@ class State:
         self.cwd, self.oldpwd, self.dirs, self.vars = saved[0], saved[1], list(saved[2]), dict(saved[3])
 
 
-VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+VAR_REF = re.compile(r"\$\{(!?)([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]+)\])?(?:(:?[-=])([^}]*))?\}"
+                     r"|\$([A-Za-z_][A-Za-z0-9_]*)")
 UNKNOWN_VAR = "$__unknown"
 
 
 def resolve_vars(text, st):
-    """C1 stage 4 (session 6, review G5/G4): `text` with the variables the walk
-    can name substituted — PWD and OLDPWD from its state, a name this command
-    assigned from its assignment (`${X:-d}` / `${X-d}` forms too). A name the
-    walk tracks but cannot name becomes `$__unknown` (never the hook's own
-    environment); any other `$NAME` is left for expand()."""
+    """THE variable resolution of the walk (C1 stage 4, session 6; one path
+    since session 7 — cd targets, redirect targets, rm targets and every
+    GIT_DIR_WRITERS argument go through it): `text` with what the walk can
+    name substituted — PWD and OLDPWD from its state; a name this command set
+    (`D=…`, `export/declare/local/readonly D=…`, `D+=…`, `read D <<< …`,
+    `printf -v D …`, `a=(…)` as `${a[N]}`, one level of `${!ref}`) from its
+    value; `${X:-d}` / `${X-d}`. A name the walk tracks but cannot name
+    becomes `$__unknown` (never the hook's own environment); any other `$NAME`
+    is left for expand()."""
     def val(name):
         if name == "PWD":
             return st.cwd, True
@@ -818,13 +841,25 @@ def resolve_vars(text, st):
         return None, False
 
     def sub(m):
-        name = m.group(1) or m.group(4)
-        v, known = val(name)
+        if m.group(6):
+            name, excl, idx, op, dflt = m.group(6), "", None, None, None
+        else:
+            excl, name, idx, op, dflt = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if excl:
+            ref, known = val(name)
+            if not known:
+                return m.group(0)
+            if ref is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ref):
+                return UNKNOWN_VAR
+            name = ref
+        key = "%s[%s]" % (name, idx) if idx not in (None, "0") or (idx == "0" and name + "[0]" in st.vars) \
+            else name
+        v, known = val(key)
         if not known:
-            return m.group(0)
-        if v is None or (v == "" and m.group(2) == ":-"):
-            if m.group(2) in (":-", "-") and v is None and m.group(3) is not None and "$" not in m.group(3):
-                return m.group(3)
+            return UNKNOWN_VAR if excl or idx is not None else m.group(0)
+        if v is None or (v == "" and op == ":-"):
+            if op in (":-", "-") and v is None and dflt is not None and "$" not in dflt:
+                return dflt
             return UNKNOWN_VAR if v is None else v
         return v
     return VAR_REF.sub(sub, text)
@@ -898,6 +933,14 @@ def check_git(words, st, env, depth):
             raise Unjudged("xargs gives git its subcommand")
         return
     sub, rest = args[i], args[i + 1:]
+    if _G["loop"]:      # session 7: a placeholder or injected configuration in the subcommand's place
+        repl = env.get("__XARGS_REPL__")
+        if repl and repl in sub:
+            raise Unjudged("the git subcommand is not a literal (an xargs placeholder %s fills it); the guard "
+                           "cannot judge what runs" % repl)
+        if st.git_config_env or any(k in GIT_CONFIG_ENV or k.startswith(GIT_CONFIG_ENV_PREFIXES) for k in env):
+            raise Unjudged("git configuration injected on the command line (GIT_CONFIG_PARAMETERS / "
+                           "GIT_CONFIG_COUNT / GIT_CONFIG_KEY_*); the guard cannot judge the alias")
     if _G["loop"] and not getattr(sub, "lit", True):
         raise Unjudged(_brace_why(sub, "the git subcommand")
                        or "the git subcommand is not a literal; the guard cannot judge what runs")
@@ -1027,6 +1070,8 @@ def empty_unset(w, st):
         if name in ("PWD", "OLDPWD"):
             v = st.cwd if name == "PWD" else st.oldpwd
             return v if v else "$__unknown"
+        if name == "__unknown":
+            return m.group(0)       # session 7: resolve_vars' mark for a value the walk cannot name
         if name in SHELL_SET or MAY_BIND.search(text) or bound(name):
             return m.group(0)
         return ""
@@ -1055,6 +1100,7 @@ def rm_destroys_repo(words, st):
         return None
     for t in targets:
         raw = t
+        t = resolve_vars(t, st)     # session 7: the walk's one variable resolution (review G5/G4 root cause)
         t = empty_unset(t, st)
         t = t.rstrip("/") or t
         glob = any(c in t for c in "*?[")
@@ -1321,6 +1367,100 @@ def _patch_files(args):
     return pos[:1] + _outputs(args, ("-o", "--output"))
 
 
+TAR_OPT_ARG = "fCbTXgKNIL"
+
+
+def _tar_files(args):
+    """tar/bsdtar (session 7): in extract mode the directories it writes into
+    (-C/--directory) and the member paths named on the line under them; in
+    create/append/update mode the archive (-f) it writes. List/diff: nothing."""
+    if not args:
+        return []
+    mode, archive, dirs, members, j = None, None, [], [], 0
+    toks = [str(t) for t in args]
+
+    def setmode(ch):
+        nonlocal mode
+        if mode is None and ch in "xcruA":
+            mode = "x" if ch == "x" else "c"
+        elif mode is None and ch in "td":
+            mode = "t"
+
+    def take(ch, val):
+        nonlocal archive
+        if ch == "f":
+            archive = val
+        elif ch == "C":
+            dirs.append(val)
+    if not toks[0].startswith("-"):          # the old style: `tar xzf F -C D`
+        pend = []
+        for ch in toks[0]:
+            setmode(ch)
+            if ch in TAR_OPT_ARG:
+                pend.append(ch)
+        j = 1
+        for ch in pend:
+            if j < len(toks):
+                take(ch, toks[j])
+                j += 1
+    while j < len(toks):
+        a = toks[j]
+        if a.startswith("--"):
+            n, eq, v = a.partition("=")
+            if n in ("--extract", "--get"):
+                setmode("x")
+            elif n in ("--create", "--append", "--update", "--concatenate", "--catenate"):
+                setmode("c")
+            elif n in ("--list", "--diff", "--compare"):
+                setmode("t")
+            elif n in ("--directory", "--file"):
+                if not eq and j + 1 < len(toks):
+                    j += 1
+                    v = toks[j]
+                take("C" if n == "--directory" else "f", v)
+            j += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            for k in range(1, len(a)):
+                ch = a[k]
+                setmode(ch)
+                if ch in TAR_OPT_ARG:
+                    v = a[k + 1:]
+                    if not v and j + 1 < len(toks):
+                        j += 1
+                        v = toks[j]
+                    take(ch, v)
+                    break
+            j += 1
+            continue
+        members.append(a)
+        j += 1
+    if mode == "x":
+        base = dirs[-1] if dirs else ""
+        return dirs + [os.path.join(base, m) if base else m for m in members]
+    if mode == "c":
+        return [archive] if archive and archive != "-" else []
+    return []
+
+
+def _cpio_files(args):
+    """cpio -i (extract) -D DIR / --directory=DIR (session 7); a `D` inside a
+    short cluster takes the next word."""
+    toks = [str(t) for t in args]
+    extract = any(t in ("--extract",) or (t.startswith("-") and not t.startswith("--") and "i" in t[1:])
+                  for t in toks)
+    out = []
+    for j, t in enumerate(toks):
+        if t.startswith("--directory="):
+            out.append(t.split("=", 1)[1])
+        elif t == "--directory" and j + 1 < len(toks):
+            out.append(toks[j + 1])
+        elif t.startswith("-") and not t.startswith("--") and "D" in t[1:]:
+            rest = t[t.index("D") + 1:]
+            out.append(rest if rest else (toks[j + 1] if j + 1 < len(toks) else ""))
+    return out if extract else []
+
+
 def _sed_in_place(a):
     if a == "--in-place" or a.startswith("--in-place="):
         return True
@@ -1381,6 +1521,18 @@ GIT_DIR_WRITERS.update({    # C1 stage 4, session 6: removers and in-place repla
     "patch": lambda a: _patch_files(a),
 })
 
+GIT_DIR_WRITERS.update({    # C1 stage 4, session 7: archive extractors and archive writers
+    "tar": lambda a: _tar_files(a),
+    "gtar": lambda a: _tar_files(a),
+    "bsdtar": lambda a: _tar_files(a),
+    "unzip": lambda a: _outputs(a, ("-d",)) + [x[2:] for x in a if x.startswith("-d") and len(x) > 2],
+    "cpio": lambda a: _cpio_files(a),
+    "7z": lambda a: [x[2:] for x in a if x.startswith("-o") and len(x) > 2],
+    "7za": lambda a: [x[2:] for x in a if x.startswith("-o") and len(x) > 2],
+    "7zr": lambda a: [x[2:] for x in a if x.startswith("-o") and len(x) > 2],
+    "zip": lambda a: _file_args(a, ("-b", "-n", "-t", "-tt", "-x", "-i", "-O", "--out"))[:1] + _outputs(a, ("-O", "--out")),
+})
+
 REDIRECT_WRITES = (">", ">>", ">|", "<>", "&>", "&>>")
 
 
@@ -1394,6 +1546,7 @@ def writes_git_dir(target, st):
     top, gits = protected()
     if not top:
         return False
+    target = resolve_vars(str(target), st)     # session 7: the one resolution path
     t = expand(target, st.cwd)
     if t is None:
         return st.cwd is None and not os.path.isabs(target) and "$" not in target and \
@@ -1544,9 +1697,11 @@ class _Walk:
             self.substs(c.get("Args") or [], st)
             words = [assign_word(a, self.data) for a in c.get("Assigns") or []] + \
                     expand_braces([word(a, self.data) for a in c.get("Args") or []])
+            here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
             if not c.get("Args"):
                 self.assigns(c.get("Assigns") or [], st)
-            here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
+            else:
+                self.binds([word(a, self.data, braces=False) for a in c.get("Args") or []], here, st)
             if pipe_src and words and piped_script(words):
                 check_text(echoed_text(pipe_src), st.child(), self.depth + 1)
             if words:
@@ -1576,6 +1731,9 @@ class _Walk:
             self.stmts(c.get("Do") or [], st)
         elif t == "ForClause":
             self.substs(c.get("Loop"), st)
+            name = ((c.get("Loop") or {}).get("Name") or {}).get("Value")
+            if name:
+                st.vars[name] = None        # session 7: the loop variable is not the value it had before
             self.stmts(c.get("Do") or [], st)
         elif t == "CaseClause":
             self.substs(c.get("Word"), st)
@@ -1587,22 +1745,88 @@ class _Walk:
         elif t in ("TimeClause", "CoprocClause"):
             if c.get("Stmt"):
                 self.stmt(c["Stmt"], st)
-        else:   # TestClause, ArithmCmd, LetClause, DeclClause, TestDecl: only what they expand runs
+        elif t == "DeclClause":     # session 7: export/declare/local/readonly/typeset set names
+            self.substs(c, st)
+            variant = (c.get("Variant") or {}).get("Value", "")
+            self.assigns(c.get("Args") or [], st, export=variant == "export")
+        else:   # TestClause, ArithmCmd, LetClause, TestDecl: only what they expand runs
             self.substs(c, st)
         self.heredocs(s, redirs, st)
 
-    def assigns(self, assigns, st):
-        """`NAME=value` with no command persists in the shell: the walk keeps
-        the value when it can name it (session 6), else marks the name unknown."""
+    def assigns(self, assigns, st, export=False):
+        """`NAME=value` that persists in the shell (no command; or a
+        declaration — export/declare/local/readonly/typeset): the walk keeps
+        the value when it can name it (session 6), else marks the name unknown.
+        Session 7: `+=` appends to a known value, an array `a=(…)` keeps each
+        literal element as `a[N]` (and `a` as `a[0]`); an exported
+        GIT_CONFIG_* name is remembered (check_git)."""
         for a in assigns:
             name = (a.get("Name") or {}).get("Value", "")
-            if not name or a.get("Append") or a.get("Index") is not None:
-                if name:
-                    st.vars[name] = None
+            if not name:
+                continue            # a declaration's option word (-r, -x)
+            if export and (name in GIT_CONFIG_ENV or name.startswith(GIT_CONFIG_ENV_PREFIXES)):
+                st.git_config_env = True
+            if a.get("Index") is not None:
+                st.vars[name] = None
                 continue
+            if a.get("Array") is not None:
+                for k in [k for k in st.vars if k.startswith(name + "[")]:
+                    del st.vars[k]
+                elems = (a["Array"].get("Elems") or [])
+                vals = []
+                for e in elems:
+                    v = word(e.get("Value"), self.data, braces=False) if e.get("Value") is not None else W("")
+                    t = resolve_vars(str(v), st)
+                    vals.append(None if (e.get("Index") is not None or "$" in t or "`" in t) else t)
+                for i, v in enumerate(vals):
+                    st.vars["%s[%d]" % (name, i)] = v
+                st.vars[name] = vals[0] if vals else ""
+                continue
+            if a.get("Naked") and a.get("Value") is None:
+                continue            # `export X`: the value is unchanged
             v = word(a.get("Value"), self.data, braces=False) if a.get("Value") is not None else W("")
             t = resolve_vars(str(v), st)
-            st.vars[name] = None if ("$" in t or "`" in t or "$(" in str(v)) else t
+            t = None if ("$" in t or "`" in t or "$(" in str(v)) else t
+            if a.get("Append"):
+                prev = st.vars.get(name, UNKNOWN_VAR) if name in st.vars else None
+                t = None if (t is None or prev is None or prev == UNKNOWN_VAR) else prev + t
+            st.vars[name] = t
+            for k in [k for k in st.vars if k.startswith(name + "[")]:
+                del st.vars[k]
+
+    def binds(self, words, here, st):
+        """Builtins that set a variable (session 7): `read [opts] NAME… [<<< W]`
+        (one name and a literal herestring: its value, whitespace-trimmed;
+        otherwise unknown), `printf -v NAME FMT ARGS…` (the formatted literal),
+        `mapfile`/`readarray`/`getopts` (unknown)."""
+        if not words:
+            return
+        b = os.path.basename(words[0])
+        if b == "read":
+            names, j = [], 1
+            while j < len(words):
+                w = words[j]
+                if w.startswith("-") and w != "-":
+                    j += 2 if w in ("-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u") else 1
+                    continue
+                names.append(str(w))
+                j += 1
+            names = names or ["REPLY"]
+            if len(names) == 1 and len(here) == 1 and getattr(here[0], "lit", True) and "-a" not in words:
+                st.vars[names[0]] = str(here[0]).strip(" \t\n")
+            else:
+                for n in names:
+                    st.vars[n] = None
+        elif b == "printf" and len(words) >= 4 and words[1] == "-v":
+            vals = words[2:]
+            if all(getattr(w, "lit", True) for w in vals[1:]):
+                st.vars[str(words[2])] = echoed_text([W("printf")] + list(words[3:]))
+            else:
+                st.vars[str(words[2])] = None
+        elif b in ("mapfile", "readarray", "getopts"):
+            for w in words[1:]:
+                if not w.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(w)):
+                    st.vars[str(w)] = None
 
     def pipeline(self, c, st):
         """Every member of a pipeline runs in a subshell: its cd never reaches
