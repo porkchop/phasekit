@@ -357,10 +357,11 @@ def land_client(args):
     if not os.path.isfile(os.path.join(d, "serving")):
         err("phasekit land: no loop turn is serving land requests right now (%s/serving is absent) — end your turn with your verdict; the landing runs the gate itself." % d)
         return 2
-    if os.path.exists(os.path.join(d, "busy")):
+    nonce = _serving_nonce(d)
+    if nonce is not None and _read_first(os.path.join(d, "busy")) == nonce:
         err("phasekit land: a gate run for this turn is already in progress — wait for it to finish, then call again.")
         return 3
-    rid = "%d-%d" % (os.getpid(), int(time.time() * 1000))
+    rid = "%s-%d-%d" % (nonce or "x", os.getpid(), int(time.time() * 1000))
     req = os.path.join(d, "req-%s.json" % rid)
     resp = os.path.join(d, "resp-%s.json" % rid)
     try:
@@ -384,7 +385,7 @@ def land_client(args):
             sys.stdout.flush()
             rc = v.get("rc", 2)
             return rc if isinstance(rc, int) else 2
-        if not os.path.isfile(os.path.join(d, "serving")) and os.path.isfile(req):
+        if os.path.isfile(req) and _serving_nonce(d) != nonce:
             rm_f(req)
             err("phasekit land: the loop stopped serving before it took the request — end your turn with your verdict.")
             return 2
@@ -394,14 +395,53 @@ def land_client(args):
     return 2
 
 
+def _read_first(path):
+    try:
+        with open(path) as fh:
+            return fh.read().split("\n", 1)[0].strip()
+    except OSError:
+        return None
+
+
+def _serving_nonce(d):
+    """The serving turn's nonce (the `serving` file: "<loop pid> <nonce>"), or
+    None when nothing serves."""
+    line = _read_first(os.path.join(d, "serving"))
+    if line is None:
+        return None
+    parts = line.split()
+    return parts[1] if len(parts) > 1 else ""
+
+
+LAND = {"nonce": ""}
+
+
 def land_serving(on):
-    """Mark the land directory served (a turn is running) or not."""
+    """Mark the land directory served (a turn is running) or not.
+
+    C1 stage 4 (review T4): every turn serves under a fresh nonce; `busy`,
+    each request and each response carry it. Turning serving ON clears what a
+    previous process left — a `busy` from a loop killed inside a served gate
+    (it refused every `phasekit land` of the next session, exit 3), orphan
+    `resp-*.json` and `req-*` — by nonce, so a live one is never clobbered."""
     d = land_dir()
     if on:
         mkdir_p(d)
+        LAND["nonce"] = "%d.%d" % (os.getpid(), time.time_ns())
+        keep = "-" + LAND["nonce"] + "-"
         try:
-            with open(os.path.join(d, "serving"), "w") as fh:
-                fh.write("%d\n" % os.getpid())
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if n == "busy" and _read_first(p) != LAND["nonce"]:
+                    rm_f(p)
+                elif n.startswith(("req-", "resp-")) and not n[n.index("-"):].startswith(keep):
+                    rm_f(p)
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(d, "serving.tmp"), "w") as fh:
+                fh.write("%d %s\n" % (os.getpid(), LAND["nonce"]))
+            os.replace(os.path.join(d, "serving.tmp"), os.path.join(d, "serving"))
         except OSError:
             pass
     else:
@@ -428,13 +468,14 @@ def land_serve_pending():
         p = os.path.join(d, n)
         v = jsonio.load(p)
         rm_f(p)
-        if not isinstance(v, dict):
-            continue
+        if not isinstance(v, dict) or not n.startswith("req-%s-" % LAND["nonce"]):
+            continue        # not this turn's (T4): a request no live client waits on
         rid = jsonio.tostring(v.get("id", ""))
         args = [a for a in (v.get("args") or []) if isinstance(a, str)]
         busy = os.path.join(d, "busy")
         try:
-            open(busy, "w").close()
+            with open(busy, "w") as fh:
+                fh.write(LAND["nonce"] + "\n")
         except OSError:
             pass
         rc, text = _serve_one(args)

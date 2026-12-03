@@ -125,4 +125,6 @@ def cost_value(metric):
         return str(int(cost_value("g_full")) + 120)
     if metric == "r":
         return str(int(cost_value("g_full")) + 300)
+    if metric.startswith("l_"):     # C1 stage 4 (T6): a served gate's prior is the loop gate's
+        return cost_value("g_" + metric[2:])
     return "0"

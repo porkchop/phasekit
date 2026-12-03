@@ -234,7 +234,7 @@ def record_close_out_sample():
     ledger.cost_sample("m", now_s() - t)
 
 
-VERDICT_SOURCES = {"both": 0, "artifact": 0, "output": 0, "none": 0}
+VERDICT_SOURCES = {"both": 0, "artifact": 0, "output": 0, "none": 0, "disagree": 0}   # disagree: C1 stage 4 (T7)
 LAST_TURN = {"verdict": None}
 
 
@@ -246,6 +246,7 @@ def run_once(prompt_file, mode, iter_num, retry):
     res = turn.RUNNER.run(prompt_file, mode=mode, iteration=iter_num, retry=retry, deadline=deadline,
                           schema=turn.schema_path())
     LAST_TURN["verdict"] = res.verdict
+    gate.land_breaker_at_turn_end()     # C1 stage 4 (T5): a breaker the served gates spent blocks now
     return res.rc
 
 
@@ -254,6 +255,8 @@ def reconcile_verdict():
     output (case 3 materialises the artifact) and count the source."""
     src = turn.reconcile(LAST_TURN["verdict"])
     VERDICT_SOURCES[src] = VERDICT_SOURCES.get(src, 0) + 1
+    if turn.RECONCILED["disagree"]:     # C1 stage 4 (T7, design 4.4 a): countable later
+        VERDICT_SOURCES["disagree"] = VERDICT_SOURCES.get("disagree", 0) + 1
     LAST_TURN["verdict"] = None
     return src
 
@@ -291,10 +294,14 @@ def memo_stats_line():
                     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v):
                         vs.add(v)
         vars_ = sorted(vs)
-    if hits + misses + runs <= 0:
+    lh, lm = S.MEMO_LAND_HITS, S.MEMO_LAND_MISSES
+    if hits + misses + runs + lh + lm <= 0:
         return ""
+    # C1 stage 4 (review T6): the served `phasekit land` gates are tallied apart
+    # (land_hits/land_misses, additive keys); loop_* stay the loop's own gate.
     return jsonio.dumps_c({"schema": 1, "loop_hits": hits, "loop_misses": misses, "model_runs": runs,
-                           "model_reusable": reusable, "model_shown_vars": vars_})
+                           "model_reusable": reusable, "model_shown_vars": vars_,
+                           "land_hits": lh, "land_misses": lm})
 
 
 def exit_trap():

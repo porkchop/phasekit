@@ -116,9 +116,12 @@ class MemoStatsLine(Fixture):
         r = self.py('stats(hits=3, misses=1)')
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
+        # C1 stage 4 (review T6): land_hits/land_misses are additive keys (the
+        # served `phasekit land` gates); every earlier key keeps its meaning.
         self.assertEqual(got, {"schema": 1, "loop_hits": 3, "loop_misses": 1,
                                "model_runs": 4, "model_reusable": 2,
-                               "model_shown_vars": ["CLAUDE_EFFORT", "SKIP_E2E"]})
+                               "model_shown_vars": ["CLAUDE_EFFORT", "SKIP_E2E"],
+                               "land_hits": 0, "land_misses": 0})
 
     def test_counters_alone_are_enough(self):
         got = json.loads(self.py('stats(misses=2)').stdout)
@@ -150,7 +153,9 @@ class Wiring(unittest.TestCase):
     def test_the_loop_counts_a_miss_only_for_its_own_gate_runs(self):
         src = self._src("gate.run_verify_gate")
         i = src.rindex("S.MEMO_LOOP_MISSES += 1")
-        self.assertIn('if S.VERIFY_INVOKER != "model":', src[i - 80:i])
+        # C1 stage 4 (T6): the loop's own gate only — a served land is MEMO_LAND_*
+        self.assertIn('if S.VERIFY_INVOKER == "loop":', src[i - 80:i])
+        self.assertIn("S.MEMO_LAND_MISSES += 1", src[i:i + 120])
 
     def test_the_model_run_is_tallied_and_the_tally_starts_empty_each_session(self):
         self.assertIn('open(S.art("logs/.memo-model-runs"), "a")', self._src("cli.phasekit_verify"))

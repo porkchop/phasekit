@@ -111,14 +111,42 @@ def record_verify_failure(cmd, label, exit_code, log, mode="", footprint=None):
     _stderr_raw(_tail(log, 50))
     err("------------------------------------------")
     if attempts >= int(S.VERIFY_MAX_ATTEMPTS):
+        if S.VERIFY_INVOKER == "land":
+            # C1 stage 4 (review T5): a served gate spends the attempt but the
+            # model is still working — the loop writes the block at turn end.
+            S.LAND_BREAKER = {"command": cmd, "attempts": attempts}
+            err("  Reached VERIFY_MAX_ATTEMPTS=%s — the loop writes phase-blocked.json when this turn ends; end your turn with your verdict." % S.VERIFY_MAX_ATTEMPTS)
+            return
         err("  Reached VERIFY_MAX_ATTEMPTS=%s — writing phase-blocked.json and stopping." % S.VERIFY_MAX_ATTEMPTS)
-        jsonio.write(S.art("phase-blocked.json"), {
-            "blocked": True,
-            "reason": "pre-commit verify failed repeatedly",
-            "command": cmd,
-            "attempts": attempts,
-            "next_step": "fix the failing verify: artifacts/phase-verify-failed.json names the command and its output. Only as a last resort, VERIFY_SKIP=1 bypasses the gate for this iteration.",
-        })
+        write_breaker_blocked(cmd, attempts)
+
+
+def write_breaker_blocked(cmd, attempts):
+    """The breaker's phase-blocked.json (record_verify_failure 540-557)."""
+    jsonio.write(S.art("phase-blocked.json"), {
+        "blocked": True,
+        "reason": "pre-commit verify failed repeatedly",
+        "command": cmd,
+        "attempts": attempts,
+        "next_step": "fix the failing verify: artifacts/phase-verify-failed.json names the command and its output. Only as a last resort, VERIFY_SKIP=1 bypasses the gate for this iteration.",
+    })
+
+
+def land_breaker_at_turn_end():
+    """C1 stage 4 (review T5): a served `phasekit land` gate that spent the
+    last breaker attempt during the turn is blocked HERE, by the loop, when
+    the turn has ended (never mid-turn, where the model's next write could
+    drop it). Returns True when it wrote phase-blocked.json."""
+    b, S.LAND_BREAKER = S.LAND_BREAKER, None
+    if not b or os.path.isfile(S.art("phase-blocked.json")):
+        return False
+    v = jsonio.load(S.art("phase-verify-failed.json"))
+    a = jsonio.raw(jsonio.alt(v.get("attempts"), 0)) if isinstance(v, dict) else "0"
+    if not (a.isdigit() and int(a) >= int(S.VERIFY_MAX_ATTEMPTS)):
+        return False        # a later green land cleared the failure record
+    err("  The turn's served gates reached VERIFY_MAX_ATTEMPTS=%s — writing phase-blocked.json and stopping." % S.VERIFY_MAX_ATTEMPTS)
+    write_breaker_blocked(b["command"], int(a))
+    return True
 
 
 def _code(c):
@@ -169,7 +197,8 @@ def _clear_verify_failed():
         v = jsonio.load(S.art("phase-verify-failed.json"))
         if not (isinstance(v, dict) and v.get("commit_refusal") is True):
             rm_f(S.art("phase-verify-failed.json"))
-        S.LAST_GATE_RED = 0
+        if S.VERIFY_INVOKER == "loop":      # T2: a served gate never moves the wrap-up's latch
+            S.LAST_GATE_RED = 0
 
 
 # --- the footprint ---------------------------------------------------------------
@@ -501,7 +530,7 @@ def verify_command_resolve():
 def run_verify_gate():
     """run_verify_gate (1026-1254). True = green."""
     if not run_contracts_gate():
-        if S.VERIFY_INVOKER != "model":
+        if S.VERIFY_INVOKER == "loop":
             S.LAST_GATE_RED = 1
         return False
     if os.environ.get("VERIFY_SKIP", "") == "1":
@@ -520,8 +549,10 @@ def run_verify_gate():
         out("Pre-commit verify: %s — reusing the green verdict recorded for this exact tree (%s, %s tier, passed %s); not re-run (v0.14.5 verify memo)."
             % (label, memo_tree[:12], jsonio.raw(journal.boundary_get("verify_memo", "tier", default="?")),
                jsonio.raw(journal.boundary_get("verify_memo", "passed_at", default="?"))))
-        if S.VERIFY_INVOKER != "model":
+        if S.VERIFY_INVOKER == "loop":
             S.MEMO_LOOP_HITS += 1
+        elif S.VERIFY_INVOKER == "land":
+            S.MEMO_LAND_HITS += 1
         _clear_verify_failed()
         return True
     if memo_tree and S.BOUNDARY_WALK_CONTEXT == "stranded" and verify_memo_hit_red(memo_tree, label, cmd):
@@ -536,19 +567,23 @@ def run_verify_gate():
         fp = journal.boundary_get("verify_red", "gate_footprint", default=None)
         record_verify_failure(cmd, label, code, memo_log, "memo", fp if isinstance(fp, list) else None)
         rm_f(memo_log)
-        if S.VERIFY_INVOKER != "model":
+        if S.VERIFY_INVOKER == "loop":
             S.LAST_GATE_RED = 1
         return False
 
     out("Pre-commit verify: %s" % label)
-    if S.VERIFY_INVOKER != "model":
+    if S.VERIFY_INVOKER == "loop":
         S.MEMO_LOOP_MISSES += 1
+    elif S.VERIFY_INVOKER == "land":
+        S.MEMO_LAND_MISSES += 1
     log = mktemp()
     fp_measured = True
     footprint = None
     fp_before = gate_status_snapshot()
     if fp_before is not None:
-        if S.VERIFY_INVOKER != "model":
+        # C1 stage 4 (review T1): only the LOOP's gate (no model alive) is
+        # journalled for a settle; a served gate's footprint is never restored.
+        if S.VERIFY_INVOKER == "loop":
             gate_pending_record(fp_before, cmd, label)
     else:
         fp_measured = False
@@ -581,15 +616,27 @@ def run_verify_gate():
             journal.boundary_kill_probe("gate", "footprint")
             if paths:
                 footprint = [p for _, p in paths]
-                if S.VERIFY_INVOKER != "model":
+                if S.VERIFY_INVOKER == "loop":
                     gate_footprint_restore(paths)
         else:
             err("  (gate footprint: git status unavailable after the gate — not measured this run)")
-        gate_pending_clear()
+        if S.VERIFY_INVOKER == "loop":
+            gate_pending_clear()
+    land_moved = None
+    if S.VERIFY_INVOKER == "land" and footprint is not None:
+        # T1 (design 5.2): the model is a live writer while a served gate
+        # runs — what changed cannot be told from what the gate wrote. It is
+        # reported, never restored and never judged here; the landing's own
+        # gate (no model alive) judges this tree's footprint.
+        land_moved, footprint = footprint, None
+        out("  (the tree changed while the gate ran — %s; not restored: the model may be writing. This verdict is not reused; the landing's gate judges the tree as it is then.)"
+            % ", ".join(land_moved))
     S.VERIFY_SECONDS_ACC += elapsed
     if verify_memo_reusable():
-        if status == 0 or elapsed > int(ledger.cost_value("g_" + memo_tier)):
-            ledger.cost_sample("g_" + memo_tier, elapsed)
+        # T6: a served gate's duration is an `l_<tier>` sample; `g_<tier>` stays the loop's own
+        metric = ("l_" if S.VERIFY_INVOKER == "land" else "g_") + memo_tier
+        if status == 0 or elapsed > int(ledger.cost_value(metric)):
+            ledger.cost_sample(metric, elapsed)
     if S.VERIFY_INVOKER != "model":
         hermetic_tests_advisory()
         scaffold_reads_advisory()
@@ -605,17 +652,17 @@ def run_verify_gate():
                 S.VERIFY_BUDGET_ADVISED = 1
                 out("ADVISORY: verify exceeded its budget (%ds > %ss, %d runs this session) — see docs/QUALITY_GATES.md 'Verify budget' for the fast/slow split." % (elapsed, S.VERIFY_BUDGET_SECONDS, S.VERIFY_OVER_BUDGET_RUNS))
     green = status == 0 and footprint is None
-    if S.VERIFY_INVOKER != "model":
+    if S.VERIFY_INVOKER == "loop":
         S.LAST_GATE_RED = 0 if green else 1
     if green:
         out("  Verify passed.")
         rm_f(log)
         _clear_verify_failed()
-        if memo_tree and verify_memo_exact_tree() and verify_memo_reusable():
+        if memo_tree and verify_memo_exact_tree() and verify_memo_reusable() and land_moved is None:
             verify_memo_record(memo_tree, memo_tier, label, cmd)
         return True
     record_verify_failure(cmd, label, status, log, "", footprint)
-    if memo_tree and verify_memo_exact_tree() and verify_memo_reusable():
+    if memo_tree and verify_memo_exact_tree() and verify_memo_reusable() and land_moved is None:
         verify_memo_record_red(memo_tree, label, cmd, status, log, footprint)
     rm_f(log)
     return False

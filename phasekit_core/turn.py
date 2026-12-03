@@ -35,6 +35,10 @@ VERDICT_FILES = {
     "light-escalation": "light-escalation.json",
 }
 SESSION_VERDICTS = ("phase-approval", "phase-update", "project-complete", "phase-blocked")
+# The order the loop body acts on the artifacts in (8596 completion, 8706
+# approval, 8762 update, 8783 blocked) — the kind a turn's verdict IS.
+LOOP_ACTS_ON = ("project-complete", "phase-approval", "phase-update", "phase-blocked")
+RECONCILED = {"disagree": False}
 # The oneOf of design §4.2, enforced here: the API refuses a top-level
 # oneOf in a tool's input schema (claude 2.1.319, probed 2026-12-03:
 # "input_schema does not support oneOf, allOf, or anyOf at the top level"),
@@ -262,12 +266,19 @@ def reconcile(verdict):
     "output" (case 3: the artifact is materialised from the output; writer
     scripts/run-until-done.sh) or "none" (case 4: the loop re-asks once)."""
     on_disk = _artifact_this_turn()
+    RECONCILED["disagree"] = False
     if on_disk:
         if verdict is None:
             return "artifact"
-        if verdict["verdict"] not in on_disk:
-            err("run-until-done: the turn's structured verdict (%s) differs from the artifact it wrote (%s) — the artifact on disk is the verdict (design §4.2)."
-                % (verdict["verdict"], ", ".join(on_disk)))
+        acted = next(k for k in LOOP_ACTS_ON if k in on_disk)
+        if verdict["verdict"] != acted:
+            # C1 stage 4 (review T7, design 4.4 a): also when the output names
+            # one of two artifacts written this turn but not the one the loop
+            # acts on — one stderr line, counted in verdict_sources.disagree.
+            RECONCILED["disagree"] = True
+            err("run-until-done: the turn's structured verdict (%s) differs from the artifact it wrote (%s) — the artifact on disk is the verdict (design §4.2)%s."
+                % (verdict["verdict"], ", ".join(on_disk),
+                   "; the loop acts on %s" % acted if len(on_disk) > 1 else ""))
         return "both"
     if verdict is None:
         return "none"

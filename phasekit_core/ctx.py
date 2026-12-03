@@ -43,6 +43,9 @@ class _State:
         self.LAST_GATE_RED = 0
         self.MEMO_LOOP_HITS = 0
         self.MEMO_LOOP_MISSES = 0
+        self.MEMO_LAND_HITS = 0         # C1 stage 4 (review T6): served `phasekit land` gates, tallied apart
+        self.MEMO_LAND_MISSES = 0
+        self.LAND_BREAKER = None        # C1 stage 4 (T5): the served gate's spent breaker, blocked at turn end
         self.VERIFY_SECONDS_ACC = 0
         self.DEADLINE_SPAN = 0
         self.DEADLINE_LEAD = 0
