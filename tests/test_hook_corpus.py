@@ -655,6 +655,88 @@ REVIEW_GUARD = [
 ]
 
 
+# C1 stage 4, session 6: the second review of the guard fixes (foundry-meta
+# programme log, session 6; the reviewer's probes review-s5/probes*.json) —
+# G1/G3/G4/G5 had closed only the spellings the first reviewer typed.
+# (command, under the loop, "deny" | "allow")
+REVIEW_S6 = [
+    # 1. G5 class: a lost cwd, ~-, $OLDPWD spellings (every session)
+    ("cd sub; cd ~-; rm -rf .git", True, "deny"),
+    ("cd sub; cd ~-; rm -rf .git", False, "deny"),
+    ("cd sub; cd $OLDPWD/; rm -rf .git", True, "deny"),
+    ("cd sub; cd $OLDPWD/; rm -rf .git", False, "deny"),
+    ('cd sub; cd "$OLDPWD"/; rm -rf .git', True, "deny"),
+    ("cd sub; cd ${OLDPWD:-x}; rm -rf .git", True, "deny"),
+    ("cd sub; cd $OLDPWD/sub/..; rm -rf .git", True, "deny"),
+    ("cd $D; rm -rf .git", True, "deny"),
+    ("cd $D; rm -rf .git", False, "deny"),
+    ("cd /tmp; cd $D; rm -rf .git", True, "deny"),
+    ("D=$PWD; cd /tmp; cd $D; rm -rf .git", True, "deny"),
+    ("D=$PWD; cd /tmp; cd $D; rm -rf .git", False, "deny"),
+    ("cd $OLDPWD; rm -rf .git", True, "deny"),
+    ('cd "$OLDPWD"; rm -rf .git', True, "deny"),
+    ("OLDPWD=/x cd $OLDPWD; rm -rf .git", True, "deny"),
+    ("cd $D; rm -rf *", False, "deny"),
+    ("cd sub; cd ~-; echo x > .git/HEAD", True, "deny"),
+    ("cd $OLDPWD; ls", True, "allow"),
+    ('cd "$OLDPWD" && git status', True, "allow"),
+    ("cd $D; rm -rf build", True, "allow"),
+    ("D=build; cd sub; rm -rf $D", True, "allow"),
+    # 2. `>& word` is a file write
+    ("echo x >& .git/HEAD", True, "deny"),
+    ("echo x >&.git/HEAD", True, "deny"),
+    ("echo x 1>& .git/HEAD", True, "deny"),
+    ("cat <<EOF >& .git/HEAD\nx\nEOF", True, "deny"),
+    ("echo x >& notes.md", True, "allow"),
+    ("ls 2>&1", True, "allow"),
+    ("echo x >&2", True, "allow"),
+    ("exec 3>&-", True, "allow"),
+    # 3. a redirect target with an expansion
+    ("echo x > .git/$f", True, "deny"),
+    ('echo x > .git/"$f"', True, "deny"),
+    ("d=.git; echo x > $d/HEAD", True, "deny"),
+    ('echo x > "$(pwd)/.git/HEAD"', True, "deny"),
+    ("echo x > `pwd`/notes.md", True, "deny"),
+    ("cd /tmp; echo x > $D/.git/HEAD", True, "deny"),
+    ("echo x > link/.git/HEAD", True, "deny"),
+    ('echo x > "$TMPDIR/x"', True, "allow"),
+    ("echo x > $OUT", True, "allow"),
+    ("echo x > out/$name.log", True, "allow"),
+    ("d=out; echo x > $d/HEAD", True, "allow"),
+    # 4. brace expansion on a redirect word
+    ("echo x > .g{i..i}t/HEAD", True, "deny"),
+    ("echo x > .{g..g}it/HEAD", True, "deny"),
+    ("echo x > .git/HEAD{,}", True, "allow"),       # two words: bash refuses the redirection
+    ("echo x > .git/{HEAD,}", True, "allow"),
+    ("echo x > out{1..1}.txt", True, "allow"),
+    ("echo x > out{1..3}.txt", True, "allow"),
+    # 5. removers and in-place replacers
+    ("rm -f .git/HEAD", True, "deny"),
+    ("rm .git/index", True, "deny"),
+    ("unlink .git/HEAD", True, "deny"),
+    ("gzip .git/index", True, "deny"),
+    ("xz .git/index", True, "deny"),
+    ("bzip2 .git/index", True, "deny"),
+    ("zstd --rm .git/index", True, "deny"),
+    ("patch .git/config < p", True, "deny"),
+    ("gzip out.log", True, "allow"),
+    ("gzip -c .git/index > /tmp/i.gz", True, "allow"),
+    ("rm -f *.tmp", True, "allow"),
+    ("patch -p1 < fix.diff", True, "allow"),
+    # 6. clustered exec options
+    ("exec -ca x git push", True, "deny"),
+    ("exec -cla x git push", True, "deny"),
+    ("exec -c ls", True, "allow"),
+    # 7. -t DIR is the destination
+    ("mv -t .git x", True, "deny"),
+    ("mv x -t .git", True, "deny"),
+    ("mv master -t .git/refs/heads", True, "deny"),
+    ("cp -t .git x", True, "deny"),
+    ("mv -t out x", True, "allow"),
+    # quoted braces are text: the command `{git,push}` (not found) runs nothing
+    ("$'\\x7b'git,push}", True, "allow"),
+]
+
 def _nest8():
     import shlex
     c = "git commit -m x"
@@ -782,6 +864,21 @@ class ReviewGuard(_Fixture):
     def test_the_old_corpus_did_not_move(self):
         """No old answer changed: BashCorpus asserts all 411 byte for byte."""
         self.assertEqual(len(BASH_CORPUS), 411)
+
+
+class ReviewSession6(_Fixture):
+    """C1 stage 4, session 6: REVIEW_S6 (the second review's guard probes)."""
+
+    def test_every_probe(self):
+        for command, loop, want in REVIEW_S6:
+            with self.subTest(command=command, loop=loop):
+                verdict, line = self.judge(command, loop)
+                self.assertEqual(verdict, want, line)
+                if verdict == "deny":
+                    self.assertTrue(line.startswith(("phasekit: the loop owns every commit", "Blocked dangerous")),
+                                    line)
+                    if not loop:
+                        self.assertTrue(line.startswith("Blocked dangerous"), line)
 
 
 REVIEW_REFUSED = sum(1 for _c, _l, w in REVIEW_GUARD if w is not None)

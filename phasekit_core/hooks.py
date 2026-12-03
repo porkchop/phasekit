@@ -488,7 +488,12 @@ def unwrap(words, env):
             words = words[skip_opts(words, 1):]; continue
         # NEW (C1 stage 4, review G3): wrappers the bash guard did not strip.
         if b == "exec":     # `exec -a NAME cmd`: NAME is argv[0], the NEXT word runs
-            words = words[skip_opts(words, 1, ("-a",)):]; continue
+            j = 1           # session 6: `-a` inside a cluster (`-ca`, `-cla`) takes the next word too
+            while j < len(words) and words[j].startswith("-") and words[j] not in ("-", "--"):
+                j += 2 if "a" in words[j][1:] else 1
+            if j < len(words) and words[j] == "--":
+                j += 1
+            words = words[j:]; continue
         if b == "unshare":
             j = 1
             while j < len(words) and words[j].startswith("-") and words[j] != "-":
@@ -769,23 +774,78 @@ class State:
     the repositories a `git init` in this command made, the aliases a
     `git config alias.*` in it defined."""
 
-    def __init__(self, cwd, new_repos=None, aliases=None):
+    def __init__(self, cwd, new_repos=None, aliases=None, vars_=None, oldpwd=None):
         self.cwd = cwd
-        self.oldpwd = None
+        self.oldpwd = oldpwd
         self.dirs = []
         self.new_repos = set(new_repos or ())
         self.aliases = dict(aliases or {})
+        # NEW (C1 stage 4, session 6): shell variables this command assigned
+        # (`d=.git;`, `D=$PWD;`) — name → value, or None when the value is not
+        # one the walk can name. Read by resolve_vars (cd and redirect targets).
+        self.vars = dict(vars_ or {})
 
     def child(self, cwd=None, unknown=False):
         """A subshell's state; `unknown` (C1 stage 4, G3): its cwd is not one
         the walk can name (chroot, systemd-run, ssh's remote shell)."""
-        return State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases)
+        return State(None if unknown else self.cwd if cwd is None else cwd, self.new_repos, self.aliases,
+                     self.vars, None if unknown else self.oldpwd)
 
     def save(self):
-        return (self.cwd, self.oldpwd, list(self.dirs))
+        return (self.cwd, self.oldpwd, list(self.dirs), dict(self.vars))
 
     def restore(self, saved):
-        self.cwd, self.oldpwd, self.dirs = saved[0], saved[1], list(saved[2])
+        self.cwd, self.oldpwd, self.dirs, self.vars = saved[0], saved[1], list(saved[2]), dict(saved[3])
+
+
+VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+UNKNOWN_VAR = "$__unknown"
+
+
+def resolve_vars(text, st):
+    """C1 stage 4 (session 6, review G5/G4): `text` with the variables the walk
+    can name substituted — PWD and OLDPWD from its state, a name this command
+    assigned from its assignment (`${X:-d}` / `${X-d}` forms too). A name the
+    walk tracks but cannot name becomes `$__unknown` (never the hook's own
+    environment); any other `$NAME` is left for expand()."""
+    def val(name):
+        if name == "PWD":
+            return st.cwd, True
+        if name == "OLDPWD":
+            return st.oldpwd, True
+        if name in st.vars:
+            return st.vars[name], True
+        return None, False
+
+    def sub(m):
+        name = m.group(1) or m.group(4)
+        v, known = val(name)
+        if not known:
+            return m.group(0)
+        if v is None or (v == "" and m.group(2) == ":-"):
+            if m.group(2) in (":-", "-") and v is None and m.group(3) is not None and "$" not in m.group(3):
+                return m.group(3)
+            return UNKNOWN_VAR if v is None else v
+        return v
+    return VAR_REF.sub(sub, text)
+
+
+def cd_target(tgt, st):
+    """Where `cd TGT` goes (None: the walk cannot follow it). `-`, `~-`,
+    `$OLDPWD`, `$OLDPWD/<rest>`, `${OLDPWD:-x}` are the previous directory
+    (session 6, review G5); a variable this command assigned is its value."""
+    t = str(tgt)
+    if t == "-":
+        return st.oldpwd
+    if t == "~-" or t.startswith("~-/"):
+        if st.oldpwd is None:
+            return None
+        t = st.oldpwd + t[2:]
+    elif "$" in t:
+        t = resolve_vars(t, st)
+    elif not getattr(tgt, "lit", True):
+        return None
+    return expand(t, st.cwd)
 
 
 def _nonlit(words):
@@ -1001,6 +1061,12 @@ def rm_destroys_repo(words, st):
         base = os.path.basename(t.rstrip("/")) if glob else None
         path = expand(os.path.dirname(t) or "." if glob else t, st.cwd)
         if path is None:
+            # NEW (C1 stage 4, session 6, review G5): with the walk's cwd lost
+            # (`cd $D`, a cd it cannot follow), a relative `.git` or glob target
+            # may be this repository's — refused, as G4's unknown-cwd arm.
+            if st.cwd is None and "$" not in t and not t.startswith(("/", "~")) and \
+                    (".git" in t.split("/") or glob):
+                return "rm -r " + t + " (from a directory the guard cannot follow: it may be this repository's)"
             continue
         if glob:
             path = os.path.realpath(path)
@@ -1059,12 +1125,12 @@ def check_words(words, herestrings, st, depth):
         tgt = next((w for w in words[1:] if not w.startswith("-") and not w.startswith("+")), None)
         if b == "popd":
             st.cwd = st.dirs.pop() if st.dirs else None
-        elif "-" in words[1:] or tgt in ("$OLDPWD", "${OLDPWD}"):     # NEW (C1 stage 4, G5): $OLDPWD is `cd -`
+        elif "-" in words[1:]:
             st.cwd = st.oldpwd
         elif tgt is None:
             st.cwd = os.path.expanduser("~") if b == "cd" else None
-        else:
-            st.cwd = expand(tgt, st.cwd) if getattr(tgt, "lit", True) or "$" in tgt else None
+        else:   # C1 stage 4 (G5, session 6): ~-, $OLDPWD…, assigned names (cd_target)
+            st.cwd = cd_target(tgt, st)
         if b == "pushd":
             st.dirs.append(prev)
         st.oldpwd = prev
@@ -1209,6 +1275,52 @@ def _target_dir(args, with_arg):
     return pos[-1:] if len(pos) >= 2 else []
 
 
+def _t_dirs(args):
+    """`-t DIR` / `--target-directory=DIR` / `-tDIR`: the destination (session 6, G4)."""
+    out = []
+    for j, a in enumerate(args):
+        if a in ("-t", "--target-directory") and j + 1 < len(args):
+            out.append(args[j + 1])
+        elif a.startswith("--target-directory="):
+            out.append(a.split("=", 1)[1])
+        elif a.startswith("-t") and len(a) > 2 and not a.startswith("--"):
+            out.append(a[2:])
+    return out
+
+
+def _outputs(args, names):
+    out = []
+    for j, a in enumerate(args):
+        if a in names and j + 1 < len(args):
+            out.append(args[j + 1])
+        else:
+            for n in names:
+                if n.startswith("--") and a.startswith(n + "="):
+                    out.append(a.split("=", 1)[1])
+    return out
+
+
+def _compress_files(args):
+    """gzip/xz/bzip2/zstd replace each FILE in place; to stdout, a test or a
+    listing, only an explicit -o output is written."""
+    to_stdout = any(a in ("--stdout", "--to-stdout", "--test", "--list") or
+                    (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("ctl"))
+                    for a in args)
+    outs = _outputs(args, ("-o", "--output"))
+    if to_stdout:
+        return outs
+    return _file_args(args, ("-S", "--suffix", "-T", "-o", "--output", "-b", "-M", "-D")) + outs
+
+
+def _patch_files(args):
+    """patch [ORIGFILE [PATCHFILE]]: the file it patches, and -o OUT."""
+    pos = _file_args(args, ("-p", "-i", "-o", "-d", "-D", "-F", "-B", "-Y", "-z", "-r", "-V", "--input",
+                            "--output", "--directory", "--strip", "--fuzz", "--reject-file", "--prefix",
+                            "--suffix", "--basename-prefix", "--ifdef", "--quoting-style",
+                            "--version-control"))
+    return pos[:1] + _outputs(args, ("-o", "--output"))
+
+
 def _sed_in_place(a):
     if a == "--in-place" or a.startswith("--in-place="):
         return True
@@ -1240,7 +1352,7 @@ def _mode_files(args):
 GIT_DIR_WRITERS = {
     "tee": lambda a: _file_args(a, ("--output-error",)),
     "cp": lambda a: _target_dir(a, ("-S", "--suffix")),
-    "mv": lambda a: _file_args(a, ("-S", "--suffix", "-t", "--target-directory")),
+    "mv": lambda a: _file_args(a, ("-S", "--suffix", "-t", "--target-directory")) + _t_dirs(a),
     "ln": lambda a: _target_dir(a, ("-S", "--suffix")),
     "install": lambda a: (_file_args(a, ("-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"))
                           if "-d" in a or "--directory" in a else
@@ -1254,6 +1366,20 @@ GIT_DIR_WRITERS = {
     "chown": _mode_files,
     "chgrp": _mode_files,
 }
+
+GIT_DIR_WRITERS.update({    # C1 stage 4, session 6: removers and in-place replacers
+    "rm": lambda a: _file_args(a),
+    "unlink": lambda a: _file_args(a),
+    "gzip": lambda a: _compress_files(a),
+    "gunzip": lambda a: _compress_files(a),
+    "xz": lambda a: _compress_files(a),
+    "unxz": lambda a: _compress_files(a),
+    "bzip2": lambda a: _compress_files(a),
+    "bunzip2": lambda a: _compress_files(a),
+    "zstd": lambda a: _compress_files(a),
+    "unzstd": lambda a: _compress_files(a),
+    "patch": lambda a: _patch_files(a),
+})
 
 REDIRECT_WRITES = (">", ">>", ">|", "<>", "&>", "&>>")
 
@@ -1275,6 +1401,30 @@ def writes_git_dir(target, st):
     rp = os.path.realpath(t)
     dot = os.path.join(top, ".git")
     return any(_under(rp, g) for g in gits) or os.path.normpath(t) == dot or rp == os.path.realpath(dot)
+
+
+def redirect_writes_git(w, st):
+    """C1 stage 4 (session 6, review G1×G4, G4): does a redirection to the
+    word `w` write this repository's .git? Brace expansion first (bash: one
+    word, or "ambiguous redirect" and nothing is written); a target with an
+    expansion is judged by what the walk can name — the variables it tracks
+    (resolve_vars), else any literal `.git` component (under whatever prefix);
+    a command substitution cannot be judged and is refused."""
+    if getattr(w, "brace", False):
+        alts = getattr(w, "alts", None)
+        if alts is not None:
+            if len([a for a in alts if a != ""]) != 1:
+                return False        # bash refuses the redirection: nothing is written
+            w = W([a for a in alts if a != ""][0])
+    text = str(w)
+    if getattr(w, "lit", True):
+        return writes_git_dir(text, st)
+    if "$(" in text or "`" in text:
+        raise Unjudged("a redirection target holds a command substitution; the guard cannot judge where it writes")
+    t = resolve_vars(text, st)
+    if "$" not in t or expand(t, st.cwd) is not None:
+        return writes_git_dir(t, st)
+    return ".git" in t.split("/")
 
 
 def echoed_text(words):
@@ -1376,10 +1526,15 @@ class _Walk:
         self.substs(redirs, st)
         if _G["loop"]:      # NEW (C1 stage 4, G4): a redirection that writes this repository's .git
             for r in redirs:
-                if r.get("Op") in REDIRECT_WRITES and r.get("Word"):
-                    t = word(r["Word"], self.data, braces=False)
-                    if writes_git_dir(t, st):
-                        raise Deny("loop", "%s %s" % (r["Op"], t))
+                op, wn = r.get("Op"), r.get("Word")
+                if not wn:
+                    continue
+                w = word(wn, self.data)
+                if op == ">&" and (str(w) == "-" or (w.lit and str(w).isdigit())):
+                    continue        # an fd duplication or a close, not a file (session 6)
+                if op in REDIRECT_WRITES or op == ">&":     # `>& word` is `&> word` (bash)
+                    if redirect_writes_git(w, st):
+                        raise Deny("loop", "%s %s" % (op, _src(wn, self.data)))
         if c is None:
             self.heredocs(s, redirs, st)
             return
@@ -1389,6 +1544,8 @@ class _Walk:
             self.substs(c.get("Args") or [], st)
             words = [assign_word(a, self.data) for a in c.get("Assigns") or []] + \
                     expand_braces([word(a, self.data) for a in c.get("Args") or []])
+            if not c.get("Args"):
+                self.assigns(c.get("Assigns") or [], st)
             here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
             if pipe_src and words and piped_script(words):
                 check_text(echoed_text(pipe_src), st.child(), self.depth + 1)
@@ -1433,6 +1590,19 @@ class _Walk:
         else:   # TestClause, ArithmCmd, LetClause, DeclClause, TestDecl: only what they expand runs
             self.substs(c, st)
         self.heredocs(s, redirs, st)
+
+    def assigns(self, assigns, st):
+        """`NAME=value` with no command persists in the shell: the walk keeps
+        the value when it can name it (session 6), else marks the name unknown."""
+        for a in assigns:
+            name = (a.get("Name") or {}).get("Value", "")
+            if not name or a.get("Append") or a.get("Index") is not None:
+                if name:
+                    st.vars[name] = None
+                continue
+            v = word(a.get("Value"), self.data, braces=False) if a.get("Value") is not None else W("")
+            t = resolve_vars(str(v), st)
+            st.vars[name] = None if ("$" in t or "`" in t or "$(" in str(v)) else t
 
     def pipeline(self, c, st):
         """Every member of a pipeline runs in a subshell: its cd never reaches
