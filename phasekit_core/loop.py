@@ -129,14 +129,57 @@ def docs_size_advisory():
             err("run-until-done: note — document(s) over the %s KB advisory budget: %s. Every session pays to carry what it reads; a living document states current behaviour and keeps its history in git (docs/QUALITY_GATES.md \"Spec integrity gate\"). Advisory only." % (dkb, "; ".join(over)))
 
 
+# Canonical upstream remote, used only when a downstream manifest predates the
+# origin_url field (run-until-done.sh 93). Keep in sync with
+# CANONICAL_ORIGIN_URL in scripts/enrich-project.py.
+PHASEKIT_CANONICAL_ORIGIN = "https://github.com/porkchop/phasekit.git"
+
+
+def _sort_v_key(v):
+    """GNU `sort -V` for release tags: digit runs compare as numbers, the
+    rest as text."""
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.findall(r"\d+|\D+", v)]
+
+
 def check_for_scaffold_update():
-    """check_for_scaffold_update (95-160): best-effort, never blocks."""
+    """check_for_scaffold_update (95-142): best-effort "a newer phasekit
+    release exists" nudge for a project carrying .scaffold/manifest.json —
+    one `git ls-remote` bounded at 5 s; every failure is silent; opt out with
+    PHASEKIT_NO_UPDATE_CHECK=1. Never blocks."""
     if os.environ.get("PHASEKIT_NO_UPDATE_CHECK", "") == "1":
         return
     manifest = os.path.join(S.ROOT_DIR, ".scaffold/manifest.json")
     if not os.path.isfile(manifest):
         return
-    not_ported("check_for_scaffold_update", "the release nudge is skipped")
+    m = jsonio.load(manifest)
+    if not isinstance(m, dict):
+        return
+    local_ver = jsonio.raw(m["scaffold_version"]) if jsonio.alt(m.get("scaffold_version"), None) is not None else ""
+    if not local_ver:
+        return
+    url = jsonio.raw(m["origin_url"]) if jsonio.alt(m.get("origin_url"), None) is not None else ""
+    url = url or PHASEKIT_CANONICAL_ORIGIN
+    url = re.sub(r"^git@([^:]+):", r"https://\1/", url, count=1)
+    url = re.sub(r"^ssh://git@", "https://", url, count=1)
+    try:
+        r = subprocess.run(["git", "ls-remote", "--tags", "--refs", url, "v*"], capture_output=True,
+                           text=True, errors="surrogateescape", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if r.returncode != 0:
+        return
+    tags = [re.sub(r".*refs/tags/", "", ln, count=1) for ln in r.stdout.split("\n") if ln]
+    if not tags:
+        return
+    latest = sorted(tags, key=_sort_v_key)[-1]
+
+    def norm(v):
+        return re.sub(r"[-+].*$", "", re.sub(r"^v", "", v, count=1), count=1)
+    norm_local, norm_latest = norm(local_ver), norm(latest)
+    if not norm_latest or norm_local == norm_latest:
+        return
+    if sorted([norm_local, norm_latest], key=_sort_v_key)[-1] == norm_latest:
+        err("ℹ phasekit %s → %s available — run 'phasekit --upgrade' (see docs/RELEASING.md)" % (local_ver, latest))
 
 
 def write_loop_env_snapshot():

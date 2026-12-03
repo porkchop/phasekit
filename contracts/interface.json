@@ -449,8 +449,7 @@
     },
     {
       "name": "PHASEKIT_VERDICT_ARTIFACTS",
-      "kind": "both",
-      "read_by": [".claude/hooks/require-verdict.sh"],
+      "kind": "exported",
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
@@ -484,6 +483,14 @@
       "semantics": "C1 (design 4.3). artifacts/logs/land, set by the loop for every turn: a model's `phasekit land [--tier fast|full]` writes a request there and waits; the LOOP process (not the model's Bash tool) serves it while the turn runs — the same preparation, refusals and staging as `phasekit verify`, then the gate with the loop's rules (footprint restored, the memo recorded on green, phase-verify-failed.json and a breaker attempt on red) — and the verb prints the output and exits 0 green / 1 red / 2 refused or not served / 3 a gate already in progress. The landing's own gate is then a memo hit on the same tree. Ignored by the verify memo's environment comparison."
     },
     {
+      "name": "PHASEKIT_LAND_TIMEOUT_SECONDS",
+      "kind": "consumed",
+      "read_by": ["scripts/run-until-done.sh"],
+      "default": "3600",
+      "container_forwarded": false,
+      "semantics": "C1 (design 4.3). How long a model's `phasekit land` waits for the loop to serve its request (whole seconds; a non-number is the default), read by the client (phasekit_core/cli.py). Distinct from `phasekit land --in-runner`'s own bound (scripts/enrich-project.py, 1800 s), which runs the loop's landing in the runner image."
+    },
+    {
       "name": "BASH_MAX_TIMEOUT_MS",
       "kind": "exported",
       "read_by": ["claude"],
@@ -495,7 +502,7 @@
     {
       "name": "PHASEKIT_ARTIFACTS_DIR",
       "kind": "both",
-      "read_by": [".claude/hooks/require-verdict.sh", "phasekit_core/hooks.py"],
+      "read_by": ["phasekit_core/hooks.py"],
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
@@ -504,7 +511,7 @@
     {
       "name": "PHASEKIT_ITER_MARKER",
       "kind": "both",
-      "read_by": [".claude/hooks/require-verdict.sh", "scripts/phasekit-pin.py", "phasekit_core/hooks.py"],
+      "read_by": ["scripts/phasekit-pin.py", "phasekit_core/hooks.py"],
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
