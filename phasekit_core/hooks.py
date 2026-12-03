@@ -393,7 +393,7 @@ def assign_word(a, data):
 # The rules (GUARD_PY, verbatim unless marked)
 # ---------------------------------------------------------------------------
 
-SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"}
 REMOTE = {"ssh", "docker", "kubectl", "podman"}
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "esac", "time", "coproc"}
 
@@ -548,9 +548,16 @@ def unwrap(words, env):
             k = j
             while k < len(words) and words[k] not in PARALLEL_SEPS:
                 k += 1
-            if k > j:
-                return _as_body(words[j:k])
             inputs = [w for w in words[k:] if w not in PARALLEL_SEPS]
+            if k > j:       # session 10: each input is appended (or fills {}); with none, stdin's lines do
+                cmd = [str(w) for w in words[j:k]]
+                srcs = [str(x) for x in inputs] if inputs else [STDIN_MARK]
+                lines = []
+                for it in srcs[:16]:
+                    q = shlex.quote(it) if it != STDIN_MARK else it
+                    lines.append(" ".join(x.replace("{}", q) for x in cmd) if any("{}" in x for x in cmd)
+                                 else " ".join(cmd + [q]))
+                return _as_body([W(x) for x in lines], "\n")
             return _as_body(inputs, "\n") if inputs else []
         if b == "ssh":              # the words after the host are the remote shell's command line
             j = skip_opts(words, 1, SSH_OPT_ARG)
@@ -607,21 +614,45 @@ def unwrap(words, env):
             return []
         if b == "xargs":
             env["__XARGS__"] = "1"
-            for k, a in enumerate(words[1:], 1):     # session 7: the -I/-i/--replace placeholder
-                if a == "-I" and k + 1 < len(words):
-                    env["__XARGS_REPL__"] = str(words[k + 1])
-                elif a.startswith("-I") and len(a) > 2:
-                    env["__XARGS_REPL__"] = a[2:]
-                elif a == "-i" or a == "--replace":
-                    env["__XARGS_REPL__"] = "{}"
-                elif a.startswith("--replace="):
-                    env["__XARGS_REPL__"] = a.split("=", 1)[1]
-                elif a.startswith("-i") and len(a) > 2:
-                    env["__XARGS_REPL__"] = a[2:]
-                elif not a.startswith("-"):
+            # session 10 (F2): the options as xargs parses them — clusters (`-0I{}`, `-rtI{}`),
+            # spaced arguments (`-n 1`, `-d '\n'`), `-i[R]`, `--replace[=R]`, BSD `-J R`
+            j = 1
+            while j < len(words):
+                a = str(words[j])
+                if a == "--":
+                    j += 1
                     break
-            words = words[skip_opts(words, 1, ("-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E", "--max-args",
-                                               "--max-procs", "--delimiter", "--arg-file")):]
+                if a.startswith("--"):
+                    n, eq, v = a.partition("=")
+                    if n in ("--replace", "-replace"):
+                        env["__XARGS_REPL__"] = v if eq else "{}"
+                    elif not eq and n in XARGS_LONG_ARG:
+                        j += 1
+                    j += 1
+                    continue
+                if not a.startswith("-") or a == "-":
+                    break
+                k = 1
+                while k < len(a):
+                    ch = a[k]
+                    if ch in "IJ":
+                        val = a[k + 1:] or (str(words[j + 1]) if j + 1 < len(words) else "")
+                        if not a[k + 1:]:
+                            j += 1
+                        env["__XARGS_REPL__"] = val
+                        break
+                    if ch == "i":
+                        env["__XARGS_REPL__"] = a[k + 1:] or "{}"
+                        break
+                    if ch in "el":
+                        break       # -e[EOF] / -l[N]: optional, glued
+                    if ch in XARGS_SHORT_ARG:
+                        if not a[k + 1:]:
+                            j += 1
+                        break
+                    k += 1
+                j += 1
+            words = words[j:]
             # session 8: what xargs fills from stdin is STDIN_MARK — the placeholder's place,
             # else one appended argument (no command at all: xargs runs echo)
             repl = env.get("__XARGS_REPL__")
@@ -637,6 +668,9 @@ def unwrap(words, env):
 
 
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+XARGS_SHORT_ARG = "adELnPsS"      # -l[N] / -e[EOF] / -i[R] take an optional GLUED value only      # session 10: short options that take an argument (glued or next)
+XARGS_LONG_ARG = ("--arg-file", "--delimiter", "--eof", "--max-lines", "--max-args", "--max-procs",
+                  "--max-chars", "--process-slot-var")
 WRAPPER_OPT_ARG = {     # session 8: options that take an argument, per wrapper
     "strace": ("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b", "-X"),
     "ltrace": ("-o", "-e", "-p", "-s", "-u", "-a", "-n", "-l"),
@@ -938,6 +972,9 @@ class State:
         self.stdin_git = False
         self.funcs = {}             # session 9 (F14): name -> (body node, its walk's data and text)
         self.func_depth = 0
+        self.local_frames = []      # session 10: `local` names of the calls in progress (restored at return)
+        self.pipe_literal = None    # session 10 (F4): the literal a pipe feeds this member, if any
+        self.in_pipe = False        # this member reads a pipe (its stdin is the upstream's output)
 
     def child(self, cwd=None, unknown=False):
         """A subshell's state; `unknown` (C1 stage 4, G3): its cwd is not one
@@ -948,6 +985,8 @@ class State:
         c.exported, c.namerefs, c.sh_aliases = dict(self.exported), dict(self.namerefs), dict(self.sh_aliases)
         c.stdin_git = self.stdin_git
         c.funcs, c.func_depth = self.funcs, self.func_depth
+        c.pipe_literal, c.in_pipe = self.pipe_literal, self.in_pipe
+        c.local_frames = self.local_frames
         return c
 
     def inherit(self, env):
@@ -955,6 +994,9 @@ class State:
         wrapper's command): the prefix assignments reach it as environment."""
         c = self.child()
         c.exported.update({k: v for k, v in env.items() if not k.startswith("__")})
+        for k, v in env.items():            # session 10: and as variables of the body's shell
+            if not k.startswith("__"):
+                c.vars[k] = v if "$" not in str(v) else None
         return c
 
     def save(self):
@@ -1129,6 +1171,8 @@ def cd_target(tgt, st):
     `$OLDPWD`, `$OLDPWD/<rest>`, `${OLDPWD:-x}` are the previous directory
     (session 6, review G5); a variable this command assigned is its value."""
     t = str(tgt)
+    if STDIN_MARK in t:
+        return None         # session 10: a directory stdin names
     if t == "-":
         return st.oldpwd
     if t == "~-" or t.startswith("~-/"):
@@ -1325,8 +1369,11 @@ def check_git(words, st, env, depth):
     """GUARD_PY check_git (647-749). C1 (row 1300), under the loop: a
     subcommand word, a `-c` value, or an argument of a subcommand that can
     write, that is not a plain literal cannot be judged; a bare `git` fed its
-    arguments by xargs neither."""
-    args = words[1:]
+    arguments by xargs neither. Session 10: a positional a function call bound
+    is that literal."""
+    args = [W(resolve_vars(str(a), st)) if (not getattr(a, "lit", True) and
+                                            re.fullmatch(r"\$\{?[0-9]\}?", str(a)) and
+                                            "$" not in resolve_vars(str(a), st)) else a for a in words[1:]]
     gdir, cdir, configs, i = env.get("GIT_DIR"), st.cwd, [], 0
     if env.get("__CWD__"):
         cdir = expand(env["__CWD__"], cdir)
@@ -1586,6 +1633,20 @@ def rm_destroys_repo(words, st):
         return None
     for t in targets:
         raw = t
+        if str(t) == "":
+            continue        # session 10: `rm -rf ""` removes nothing
+        if "$(" in str(t) or "`" in str(t):
+            # session 10 (F7): `rm -rf $(echo .git)` — a literal substitution is what it prints
+            t = _subst_literal(str(t), st)
+            if t is None:
+                if _G["loop"]:
+                    raise Unjudged("a recursive rm target is a command substitution; the guard cannot judge it")
+                continue
+            for t1 in t.split() or [t]:
+                hit = rm_destroys_repo([W("rm"), W("-r"), W(t1)], st)
+                if hit:
+                    return hit
+            continue
         t = resolve_vars(t, st)     # session 7: the walk's one variable resolution (review G5/G4 root cause)
         t = empty_unset(t, st)
         t = t.rstrip("/") or t
@@ -1630,6 +1691,65 @@ def rm_destroys_repo(words, st):
     return None
 
 
+POSITIONAL_SPREAD = ("$@", "${@}", "$*", "${*}")
+
+
+def _spread_positionals(words, st):
+    """`"$@"` / `$*` as whole words become the bound positionals, one word
+    each (session 10); unbound ones stay as written (the old rules judge them)."""
+    if not any(str(w) in POSITIONAL_SPREAD[:2] or (k == 0 and str(w) in POSITIONAL_SPREAD)
+               for k, w in enumerate(words)):
+        return words
+    keys = sorted((int(k) for k in st.vars if k.isdigit() and k != "0"))
+    if not keys or any(st.vars[str(k)] is None for k in keys):
+        return words
+    out = []
+    for i_, w in enumerate(words):
+        if str(w) in POSITIONAL_SPREAD[:2] or (i_ == 0 and str(w) in POSITIONAL_SPREAD):
+            out.extend(W(st.vars[str(k)], STDIN_MARK not in st.vars[str(k)]) for k in keys)
+        else:
+            out.append(w)
+    return out
+
+
+def _subst_literal(text, st):
+    """Session 10: `$(…)` / `` `…` `` parts of a word replaced by what a
+    literal echo/printf (or `pwd`) prints; None when one is not literal."""
+    out, i = [], 0
+    while i < len(text):
+        if text.startswith("$(", i) and not text.startswith("$((", i):
+            depth_, j = 0, i + 1
+            while j < len(text):
+                if text[j] == "(":
+                    depth_ += 1
+                elif text[j] == ")":
+                    depth_ -= 1
+                    if depth_ == 0:
+                        break
+                j += 1
+            inner = text[i + 2:j]
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            if j < 0:
+                return None
+            inner = text[i + 1:j]
+        else:
+            out.append(text[i])
+            i += 1
+            continue
+        if inner.strip() in ("pwd", "pwd -P", "pwd -L"):
+            if st.cwd is None:
+                return None
+            out.append(st.cwd)
+        else:
+            lo = _literal_output(inner, st) if inner.strip() else ""
+            if lo is None:
+                return None
+            out.append(lo.rstrip("\n"))
+        i = j + 1
+    return "".join(out)
+
+
 def check_words(words, herestrings, st, depth):
     """GUARD_PY check_words (866-987). `herestrings` are the command's <<<
     words (the old lexer carried them as marked words). C1 (row 1300), under
@@ -1637,13 +1757,22 @@ def check_words(words, herestrings, st, depth):
     `$(which git)`, `git$(true)` — is judged as git when a git subcommand
     follows (the v0.18.3 rule, now seeing the whole word) and is otherwise
     refused: the guard cannot judge what runs."""
+    # session 10 (F3): "$@" / $* / "${@}" spread the positionals the walk bound (a function call)
+    words = _spread_positionals(list(words), st)
+    bypass_funcs = bool(words) and os.path.basename(str(words[0])) in ("command", "builtin")
     env = {}
     words = unwrap(list(words), env)
     if not words:
         return
     if env.get("__NOCWD__"):
         st = st.child(unknown=True)
-    envx = {k: v for k, v in env.items() if not k.startswith("__")}
+    if not getattr(words[0], "lit", True) and re.fullmatch(r"\$\{?[0-9]\}?", str(words[0])):
+        # session 10 (F3): a POSITIONAL command word a function call bound (`"$1" status`);
+        # any other variable as the command word stays refused (row 1300)
+        r0 = resolve_vars(str(words[0]), st)
+        if "$" not in r0 and "`" not in r0 and STDIN_MARK not in r0 and r0.strip() and " " not in r0.strip():
+            words = [W(r0.strip())] + list(words[1:])
+    envx = {k: resolve_vars(str(v), st) for k, v in env.items() if not k.startswith("__")}
     if os.path.basename(words[0]) in SHELLS and _syntax_check_only(words):
         return      # session 8: `bash -n` / `sh -n` parses and runs nothing
     if _G["loop"]:
@@ -1655,16 +1784,29 @@ def check_words(words, herestrings, st, depth):
             check_text(h, st.inherit(envx), depth + 1)
     w0 = words[0]
     b = os.path.basename(w0)
-    if _G["loop"] and STDIN_MARK in w0:     # session 8 (rule 2)
+    if _G["loop"] and STDIN_MARK in w0 and st.pipe_literal is None:     # session 8 (rule 2)
         raise Unjudged("the command comes from stdin (xargs fills the command word); the guard cannot judge it")
-    if b in st.funcs and st.func_depth < 2 and depth < MAX_DEPTH:
+    if b in st.funcs and not bypass_funcs and (st.func_depth >= 2 or depth >= MAX_DEPTH):
+        # beyond the walk's depth: the body judged with the positionals unknown (session 10)
+        body, data, text = st.funcs[b]
+        deep = st.child()
+        for k in [str(i) for i in range(1, 10)]:
+            deep.vars[k] = None
+        deep.func_depth = st.func_depth + 1
+        if depth < MAX_DEPTH + 2:
+            _Walk(data, depth + 1, text).stmt(body, deep)
+        return
+    if b in st.funcs and not bypass_funcs and st.func_depth < 2 and depth < MAX_DEPTH:
         # session 9 (F14): the body again with the call's literal arguments as $1 $2 … (two levels)
         # A function runs in the CALLER's shell: its cd, export and assignments persist;
         # only the positionals are the call's (restored after).
         body, data, text = st.funcs[b]
         newpos = {}
         for n, a in enumerate(words[1:], 1):        # the call's arguments, in the CALLER's positionals
-            t = resolve_vars(str(a), st)
+            t = str(a)
+            if "$(" in t or "`" in t:
+                t = _subst_literal(t, st) or t      # session 10: `f "$(echo .git)"`
+            t = resolve_vars(t, st)
             newpos[str(n)] = None if ("$" in t and STDIN_MARK not in t) else t
         saved_pos = {k: v for k, v in st.vars.items() if k.isdigit() and k != "0"}
         for k in saved_pos:
@@ -1672,10 +1814,16 @@ def check_words(words, herestrings, st, depth):
         st.vars.update(newpos)
         st.exported.update(envx)
         st.func_depth += 1
+        st.local_frames.append({})
         try:
             _Walk(data, depth + 1, text).stmt(body, st)
         finally:
             st.func_depth -= 1
+            for n_, (had, v_) in st.local_frames.pop().items():
+                if had:
+                    st.vars[n_] = v_
+                else:
+                    st.vars.pop(n_, None)
             for k in [k for k in st.vars if k.isdigit() and k != "0"]:
                 del st.vars[k]
             st.vars.update(saved_pos)
@@ -1787,9 +1935,15 @@ def check_words(words, herestrings, st, depth):
                 j += 2; continue
             if not flag.startswith("--") and "c" in flag[1:]:
                 if j + 1 < len(words):
-                    if _G["loop"] and STDIN_MARK in words[j + 1] and \
+                    if _G["loop"] and STDIN_MARK in words[j + 1] and st.pipe_literal is None and \
                             str(words[j + 1]).strip() .startswith(STDIN_MARK):
                         raise Unjudged("the shell's script comes from stdin (xargs); the guard cannot judge it")
+                    body_ = words[j + 1]
+                    if not getattr(body_, "lit", True) and "$" in str(body_):
+                        r_ = resolve_vars(str(body_), st)       # session 10: the OUTER shell expanded it
+                        if "$" not in r_ or r_ != str(body_):
+                            words = list(words)
+                            words[j + 1] = W(r_, "$" not in r_)
                     child = st.inherit(envx)
                     for k in [k for k in child.vars if k.isdigit()]:
                         del child.vars[k]
@@ -1801,6 +1955,9 @@ def check_words(words, herestrings, st, depth):
             j += 1
         return
     if b == "eval":
+        rw = _resolved_words(words[1:], st)
+        if rw is not None and any(not getattr(w, "lit", True) for w in words[1:]):
+            words = [words[0]] + rw         # session 10: `eval "$1"` in a call
         if envx:
             check_text(" ".join(words[1:]), st.inherit(envx), depth + 1)
         else:
@@ -1857,7 +2014,7 @@ def check_words(words, herestrings, st, depth):
         if cand is None:
             for k2 in range(j, len(words) - 1):
                 if words[k2] in ("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex",
-                                 "-iregex") and names_git(words[k2 + 1]) and \
+                                 "-iregex") and names_git(resolve_vars(str(words[k2 + 1]), st)) and \
                         not (k2 > 0 and words[k2 - 1] in ("!", "-not")):
                     root = resolve_vars(str((targets or ["."])[0]), st).rstrip("/") or "."
                     cand = root + "/.git"
@@ -1968,6 +2125,44 @@ def _script_file_arg(words, st, envx, depth):
             check_text(v, st.inherit(envx), depth + 1)
 
 
+def _resolved_words(words, st):
+    """The words with every expansion the walk can name substituted; None when
+    one cannot be (session 10)."""
+    out = []
+    for w in words:
+        if getattr(w, "lit", True):
+            out.append(w)
+            continue
+        r = resolve_vars(str(w), st)
+        if "$" in r or "`" in r or STDIN_MARK in r:
+            return None
+        out.append(W(r))
+    return out
+
+
+def _inner_calls(node, data):
+    """Session 10 (F1): every simple command's words inside a compound
+    command (not inside substitutions), in order."""
+    out = []
+
+    def walk(n):
+        if isinstance(n, dict):
+            t = n.get("Type")
+            if t in ("CmdSubst", "ProcSubst"):
+                return
+            if t == "CallExpr" and n.get("Args"):
+                out.append([word(a, data) for a in n["Args"]])
+                return
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+    walk(node)
+    return out[:64]
+
+
 def _literal_output(text, st):
     """What a command line PRINTS when every command in it is a literal echo /
     printf (session 9, F9/F10); None otherwise."""
@@ -1983,6 +2178,8 @@ def _literal_output(text, st):
             t = c.get("Type")
             if t == "CallExpr" and c.get("Args") and not c.get("Assigns"):
                 ws = [word(a, data) for a in c["Args"]]
+                if str(ws[0]) in ("true", ":") and len(ws) == 1:
+                    continue        # session 10: prints nothing
                 if os.path.basename(str(ws[0])) not in ("echo", "printf") or not all(w.lit for w in ws):
                     return False
                 txt = echoed_text(ws)
@@ -2042,8 +2239,12 @@ def _stdin_target(t, st):
         return False
     if st.stdin_git or cwd_in_git(st):
         return True
-    head = t.split(STDIN_MARK, 1)[0]
-    return head in ("", "./")
+    if st.pipe_literal is not None:
+        return False        # session 10: a literal pipe — xargs_items judges each concrete item
+    head, tail = t.split(STDIN_MARK, 1)
+    if names_git(tail):
+        return True         # `{}/.git`
+    return head in ("", "./") and tail in ("", "/")     # `{}/node_modules` names its own leaf
 
 
 def _recursive_rm(words):
@@ -2452,6 +2653,11 @@ GIT_DIR_WRITERS.update({    # C1 stage 4, session 8 (rule 4): output-position wr
     "setfacl": lambda a: _file_args(a, ("-m", "-x", "-M", "-X", "--modify", "--remove", "--set", "--set-file")),
     "setcap": lambda a: _file_args(a)[1:],
     "rmdir": lambda a: _file_args(a),
+    # session 10 (F5): CREATING a path inside .git can wedge git (.git/index.lock, refs/heads/x.lock)
+    "touch": lambda a: _file_args(a, ("-d", "-r", "-t", "--date", "--reference")),
+    "mkdir": lambda a: _file_args(a, ("-m", "--mode", "--context")),
+    "mkfifo": lambda a: _file_args(a, ("-m", "--mode", "--context")),
+    "mknod": lambda a: _file_args(a, ("-m", "--mode", "--context"))[:1],
     "sponge": lambda a: _file_args(a),      # session 9 (F7): `sponge [-a] FILE` writes FILE
     "perl": lambda a: _perl_files(a),
 })
@@ -2593,6 +2799,17 @@ def _may_execute(words):
         return True
     if b in EXECUTORS:
         return True
+    if b == "sed" and any(re.search(r"(^|[;\n]\s*)e(\s|$)|/[gpIiMm0-9]*e[gpIiMm0-9]*$", str(w)) for w in words[1:]):
+        return True     # session 10: sed's e command / s///e flag runs a shell
+    if b in ("vim", "vi", "ex", "nvim", "ed") and any("!" in str(w) for w in words[1:]):
+        return True
+    if b in ("make", "gmake") and "-f-" in [str(w) for w in words]:
+        return True
+    if b in ("make", "gmake") and "-f" in [str(w) for w in words] and \
+            [str(w) for w in words][[str(w) for w in words].index("-f") + 1:][:1] == ["-"]:
+        return True     # a makefile from stdin
+    if b in ("perl", "ruby") and any("`" in str(w) for w in words[1:]):
+        return True
     return any(EXEC_WORDS.search(str(w)) for w in words[1:] if str(w) not in EXEC_SUBCOMMANDS)
 
 
@@ -2641,14 +2858,32 @@ def echoed_text(words):
         flags = [a for a in args if a in ("-e", "-n", "-E")]
         text = " ".join(a for a in args if a not in ("-e", "-n", "-E"))
         return _decode_escapes(text) if "-e" in flags else text.replace("\\n", "\n")
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if args[:1] == ["-v"]:
+        args = args[2:]
     if not args:
         return ""
     fmt, vals = args[0], list(args[1:])
+    spec = re.compile(r"%([-+ 0#]*)(\d*)(?:\.(\d+))?([sbdqcixXuoeEfgG])")
 
     def conv(m):
         v = vals.pop(0) if vals else ""
-        return _decode_escapes(v) if m.group(0) == "%b" else v
-    out = re.sub(r"%[sbdq]", conv, _decode_escapes(fmt).replace("%%", "\x00"))
+        kind = m.group(4)
+        if kind == "b":
+            v = _decode_escapes(v)
+        elif kind == "c":
+            v = v[:1]
+        if m.group(3) is not None and kind in "sbq":
+            v = v[:int(m.group(3))]
+        w = int(m.group(2) or 0)
+        return v.ljust(w) if "-" in m.group(1) else v.rjust(w)
+    f2 = _decode_escapes(fmt).replace("%%", "\x00")
+    out = spec.sub(conv, f2)
+    n = 0
+    while vals and spec.search(f2) and n < 64:      # session 10: the format is reused
+        out += spec.sub(conv, f2)
+        n += 1
     return out.replace("\x00", "%")
 
 
@@ -2810,22 +3045,63 @@ class _Walk:
         elif t == "WhileClause":
             here = [word(r.get("Word"), self.data) for r in redirs if r.get("Op") == "<<<"]
             cond = c.get("Cond") or []
-            if here and len(cond) == 1 and (cond[0].get("Cmd") or {}).get("Type") == "CallExpr":
+            cw = [word(a, self.data, braces=False) for a in (cond[0].get("Cmd") or {}).get("Args") or []] \
+                if len(cond) == 1 and (cond[0].get("Cmd") or {}).get("Type") == "CallExpr" else []
+            if here and cw:
                 # session 8: `while read D; do …; done <<< W` — the loop's herestring feeds the read
-                self.binds([word(a, self.data, braces=False) for a in cond[0]["Cmd"].get("Args") or []], here, st)
+                self.binds(cw, here, st)
                 self.stmts(c.get("Do") or [], st)
+            elif cw and os.path.basename(str(cw[0])) == "read":
+                # session 10 (F4): the lines a pipe (or `< <(…)`, `< FILE`) feeds the read
+                src = None
+                for r in redirs:
+                    if r.get("Op") == "<" and r.get("Word"):
+                        t_ = _src(r["Word"], self.data)
+                        src = _literal_output(t_[2:-1], st) if t_.startswith("<(") and t_.endswith(")") else None
+                        src = src if src is not None else STDIN_MARK
+                if src is None and st.in_pipe:
+                    src = st.pipe_literal if st.pipe_literal is not None else STDIN_MARK
+                if src is not None:
+                    lines = [ln for ln in src.split("\n") if ln.strip()] if src != STDIN_MARK else [STDIN_MARK]
+                    for ln in lines[:16]:
+                        sub_st = st.child()
+                        self.binds(cw, [W(ln)], sub_st)
+                        self.stmts(c.get("Do") or [], sub_st)
             self.stmts(cond, st)
             self.stmts(c.get("Do") or [], st)
         elif t == "ForClause":
             self.substs(c.get("Loop"), st)
             name = ((c.get("Loop") or {}).get("Name") or {}).get("Value")
             items = (c.get("Loop") or {}).get("Items")
-            if name and items:      # session 8: the body once per literal item (the first 16)
-                vals = expand_braces([word(w, self.data) for w in items])
-                for v in vals[:16]:
-                    t = resolve_vars(str(v), st)
-                    if "$" in t or "`" in t or any(ch in t for ch in "*?["):
+            loop_ = c.get("Loop") or {}
+            if name and loop_.get("Type") == "WordIter" and not items and not loop_.get("InPos"):
+                # session 10: `for d; do` iterates the positionals
+                keys = sorted(int(k) for k in st.vars if k.isdigit() and k != "0")
+                vals_ = [st.vars[str(k)] for k in keys]
+                items_vals = [v for v in vals_ if v is not None]
+            else:
+                items_vals = []
+                for v in expand_braces([word(w, self.data) for w in items or []]):
+                    t = str(v)
+                    if "$(" in t or "`" in t:       # session 10: `for d in $(echo .git)`
+                        t = _subst_literal(t, st)
+                        if t is None:
+                            continue
+                        items_vals.extend(t.split())
                         continue
+                    t = resolve_vars(t, st)
+                    if "$" in t:
+                        continue
+                    if any(ch in t for ch in "*?["):        # session 10: a glob item, as it matches on disk
+                        import glob as _g
+                        base_ = st.cwd or "/"
+                        ms = _g.glob(t if os.path.isabs(t) else os.path.join(base_, t))
+                        items_vals.extend(os.path.relpath(x, base_) if not os.path.isabs(t) else x
+                                          for x in sorted(ms)[:16])
+                        continue
+                    items_vals.append(t)
+            if name and items_vals:     # session 8: the body once per literal item (the first 16)
+                for t in items_vals[:16]:
                     sub_st = st.child()
                     sub_st.vars[name] = t
                     self.stmts(c.get("Do") or [], sub_st)
@@ -2841,10 +3117,8 @@ class _Walk:
             name = (c.get("Name") or {}).get("Value")
             if name:
                 st.funcs[name] = (c["Body"], self.data, "\n".join(self.lines))
-            decl = st.child()       # session 9: a definition runs nothing — its cd never leaks, and its
-            for k in [str(i) for i in range(1, 10)]:    # positionals are the caller's (unknown here)
-                decl.vars[k] = None
-            self.stmt(c["Body"], decl)
+            # session 10 (F3): a definition runs nothing — the body is judged at each call, with
+            # the call's arguments; a call deeper than the walk follows is judged with them unknown
         elif t in ("TimeClause", "CoprocClause"):
             if c.get("Stmt"):
                 self.stmt(c["Stmt"], st)
@@ -2854,6 +3128,12 @@ class _Walk:
             flags = "".join(str(word(a["Value"], self.data, braces=False))[1:] for a in c.get("Args") or []
                             if a.get("Naked") and a.get("Value") is not None
                             and str(word(a["Value"], self.data, braces=False)).startswith("-"))
+            if variant in ("local", "declare", "typeset") and st.local_frames and "g" not in flags:
+                frame = st.local_frames[-1]         # session 10: function-scoped, restored at return
+                for a in c.get("Args") or []:
+                    n_ = (a.get("Name") or {}).get("Value")
+                    if n_ and n_ not in frame:
+                        frame[n_] = (n_ in st.vars, st.vars.get(n_))
             self.assigns(c.get("Args") or [], st, export=variant == "export" or "x" in flags,
                          nameref="n" in flags)
         else:   # TestClause, ArithmCmd, LetClause, TestDecl: only what they expand runs
@@ -3001,21 +3281,57 @@ class _Walk:
                 names.append(str(w))
                 j += 1
             names = names or ["REPLY"]
-            if len(names) == 1 and len(here) == 1 and getattr(here[0], "lit", True) and "-a" not in words:
-                st.vars[names[0]] = str(here[0]).strip(" \t\n")
+            if not here:        # session 10: read from the pipe the walk knows, else from stdin it does not
+                lit_ = st.pipe_literal if st.in_pipe else None
+                here = [W(lit_.split("\n")[0])] if lit_ is not None else [W(STDIN_MARK)]
+            if here and str(here[0]) == STDIN_MARK:
+                for n in names:
+                    st.vars[n] = STDIN_MARK      # session 10: the line comes from stdin
+            elif len(names) == 1 and len(here) == 1 and "-a" not in words and \
+                    (getattr(here[0], "lit", True) or "$" not in resolve_vars(str(here[0]), st)):
+                st.vars[names[0]] = resolve_vars(str(here[0]), st).strip(" \t\n")
             else:
                 for n in names:
                     st.vars[n] = None
         elif b == "printf" and len(words) >= 4 and words[1] == "-v":
-            vals = words[2:]
-            if all(getattr(w, "lit", True) for w in vals[1:]):
-                st.vars[str(words[2])] = echoed_text([W("printf")] + list(words[3:]))
+            rw_ = _resolved_words(words[3:], st)
+            if rw_ is not None:
+                st.vars[str(words[2])] = echoed_text([W("printf")] + list(rw_))
             else:
                 st.vars[str(words[2])] = None
+        elif b in ("mapfile", "readarray") and [w for w in words[1:] if not str(w).startswith("-")]:
+            name_ = [str(w) for w in words[1:] if not str(w).startswith("-")][-1]
+            lines_ = [ln for ln in str(here[0]).split("\n")] if here and getattr(here[0], "lit", True) else None
+            for k_ in [k_ for k_ in st.vars if k_.startswith(name_ + "[")]:
+                del st.vars[k_]
+            if lines_ is None:
+                st.vars[name_ + "[0]"] = STDIN_MARK      # session 10: lines the walk cannot read
+                st.vars[name_] = STDIN_MARK
+            else:
+                for i_, ln in enumerate(lines_[:64]):
+                    st.vars["%s[%d]" % (name_, i_)] = ln
+                st.vars[name_] = lines_[0] if lines_ else ""
         elif b in ("mapfile", "readarray", "getopts"):
             for w in words[1:]:
                 if not w.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(w)):
                     st.vars[str(w)] = None
+        elif b == "unset" and "-f" in [str(w) for w in words[1:]]:
+            for w in words[1:]:         # session 10: the function is gone
+                st.funcs.pop(str(w), None)
+        elif b == "shift":      # session 10: shift [N] moves the positionals the walk bound
+            n_ = int(str(words[1])) if len(words) > 1 and str(words[1]).isdigit() else 1
+            keys = sorted(int(k) for k in st.vars if k.isdigit() and k != "0")
+            vals_ = [st.vars[str(k)] for k in keys][n_:]
+            for k in keys:
+                del st.vars[str(k)]
+            for i_, v_ in enumerate(vals_, 1):
+                st.vars[str(i_)] = v_
+        elif b == "set" and len(words) > 1 and not str(words[1]).startswith(("-", "+")):
+            for k in [k for k in st.vars if k.isdigit() and k != "0"]:
+                del st.vars[k]
+            for i_, w in enumerate(words[1:], 1):       # session 10: `set a b` sets the positionals too
+                t = resolve_vars(str(w), st)
+                st.vars[str(i_)] = None if "$" in t else t
         elif b == "set" and "--" in words[1:]:      # session 8: the positionals
             for k in [k for k in st.vars if k.isdigit() and k != "0"]:
                 del st.vars[k]
@@ -3057,6 +3373,24 @@ class _Walk:
             mc = m.get("Cmd") or {}
             words = [word(a, self.data) for a in mc.get("Args") or []] if mc.get("Type") == "CallExpr" else []
             b = os.path.basename(words[0]) if words else ""
+            if _G["loop"] and i and (mc.get("Type") not in ("CallExpr", None) or b in st.funcs):
+                # session 10 (F1): a COMPOUND sink (`{ bash; }`, `(bash)`, if/while/for/case) or a
+                # function whose body runs a shell — its inner commands are the sink
+                inner = _inner_calls(mc if mc.get("Type") != "CallExpr" else st.funcs[b][0],
+                                     self.data if mc.get("Type") != "CallExpr" else st.funcs[b][1])
+                if mc.get("Type") == "CallExpr":        # `g(){ "$@"; }; echo X | g bash`
+                    inner = [(list(words[1:]) + iw[1:]) if str(iw[0]) in POSITIONAL_SPREAD and words[1:] else iw
+                             for iw in inner]
+                for iw in inner:
+                    if piped_script(iw):
+                        if transformed or generated:
+                            raise Unjudged("a shell reads a script from a pipe the guard cannot read (it is "
+                                           "generated or transformed upstream)")
+                        if literal_src is not None:
+                            check_text(literal_src, st.child(), self.depth + 1)
+                    elif literal_src is not None and _may_execute(iw) and _reserved_text(literal_src, st):
+                        raise Unjudged("a reserved command is piped into a program that may run it (%s)"
+                                       % os.path.basename(str(iw[0])))
             if _G["loop"] and i and words:
                 env = {}
                 try:
@@ -3081,25 +3415,41 @@ class _Walk:
                                    % os.path.basename(uw[0]))
             saved = st.save()
             st.stdin_git = st.stdin_git or upstream_git
-            self.cmd(m, st, pipe_src if i else None)
-            if _G["loop"] and i and literal_src is not None and b == "xargs":
+            prev_pipe = (st.pipe_literal, st.in_pipe)
+            # the literal reaches THIS member only through tee/cat (pipe_src survives them)
+            st.pipe_literal, st.in_pipe = (literal_src if i and pipe_src is not None else None), bool(i)
+            try:
+                self.cmd(m, st, pipe_src if i else None)
+            finally:
+                st.pipe_literal, st.in_pipe = prev_pipe
+            if _G["loop"] and i and literal_src is not None and pipe_src is not None and b == "xargs":
                 self.xargs_items(words, literal_src, st)        # session 9: the items it will pass, judged
             st.restore(saved)
             if any(names_git(resolve_vars(str(w), st)) for w in words[1:]):
                 upstream_git = True
             if i == 0:
                 pipe_src = words if b in ("echo", "printf") else None
-                literal_src = echoed_text(words) if b in ("echo", "printf") and \
-                    all(getattr(w, "lit", True) for w in words) else None
+                rw = _resolved_words(words, st)     # session 10: `echo "$1" | bash` in a call
+                literal_src = echoed_text(rw) if b in ("echo", "printf") and rw is not None else None
+                if literal_src is not None and pipe_src is not None:
+                    pipe_src = rw
                 generated = b == "xargs"
                 transformed = b in DECODERS     # session 9: `base64 -d <<< … | sh`
+                if b in st.funcs and len(words) == 1:      # session 10: a function that only echoes
+                    body_, data_, _t = st.funcs[b]
+                    lo = _literal_output(_src(body_, data_), st)
+                    if lo is not None:
+                        literal_src = lo
+                        pipe_src = [W("printf"), W("%s"), W(lo)]
                 if mc.get("Type") in ("Block", "Subshell"):     # session 9 (F10): `{ echo …; } | bash`
                     lo = _literal_output(_src(mc, self.data), st)
                     if lo is not None:
                         literal_src = lo
                         pipe_src = [W("printf"), W("%s"), W(lo)]
             else:
-                if b not in ("tee", "cat"):
+                passthrough = mc.get("Type") in ("Block", "Subshell") and all(
+                    os.path.basename(str(iw[0])) in ("cat", "tee", "true", ":") for iw in _inner_calls(mc, self.data))
+                if b not in ("tee", "cat") and not passthrough:
                     pipe_src = None
                 if b and b not in ("tee", "cat") and not piped_script(words):
                     transformed = transformed or literal_src is not None

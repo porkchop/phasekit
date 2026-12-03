@@ -646,7 +646,7 @@ REVIEW_GUARD = [
     ("ls .git", True, None),
     ("cp .git/HEAD /tmp/x", True, None),
     ("tee /tmp/x < .git/HEAD", True, None),
-    ("touch .git/x", True, None),
+    ("touch .git/x", True, ("loop", "`touch … .git/x`")),     # session 10 (F5, declared): creating in .git wedges git
     ("sed -n 1p .git/config", True, None),
     ("echo x > notes.md", True, None),
     ("echo x > {other}/.git/HEAD", True, None),
@@ -1019,6 +1019,77 @@ REVIEW_S9 = [
     ("git --exec-path=/tmp/bin status", True, "deny", None),
 ]
 
+# C1 stage 4, session 10: the sixth review's items, both directions (the full
+# round-6 set is tests/fixtures/guard-review-s10.json). (command, loop, "deny"|"allow")
+REVIEW_S10 = [
+    # F1 compound and function sinks
+    ("echo 'git commit -m x' | { bash; }", True, "deny"),
+    ("echo 'git commit -m x' | (bash)", True, "deny"),
+    ("echo 'git commit -m x' | if true; then bash; fi", True, "deny"),
+    ("echo 'git commit -m x' | while :; do bash; break; done", True, "deny"),
+    ("echo 'git commit -m x' | for x in 1; do sh; done", True, "deny"),
+    ("echo 'git commit -m x' | case x in *) bash;; esac", True, "deny"),
+    ("echo 'git commit -m x' |& { bash; }", True, "deny"),
+    ("g(){ bash; }; echo 'git commit -m x' | g", True, "deny"),
+    ("g(){ \"$@\"; }; echo 'rm -rf .git' | g bash", True, "deny"),
+    ("echo 'npm test' | { bash; }", True, "allow"),
+    ("echo hi | { cat; }", True, "allow"),
+    # F2 xargs options
+    ("echo 'rm -rf .git' | xargs -n 1 -I{} sh -c '{}'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -0I{} sh -c '{}'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -rI{} sh -c '{}'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -tI{} sh -c '{}'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs --replace sh -c '{}'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -iR sh -c 'R'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -J R sh -c 'R'", True, "deny"),
+    ("echo 'rm -rf .git' | xargs -d '\\n' -I{} bash -c '{}'", True, "deny"),
+    ("echo 'npm test' | xargs -0I{} sh -c '{}'", True, "allow"),
+    ("echo build | xargs -n 1 rm -rf", True, "allow"),
+    # F3 "$@" dispatch
+    ("run(){ \"$@\"; }; run npm test", True, "allow"),
+    ("run(){ \"$@\"; }; run git commit -m x", True, "deny"),
+    ("run(){ \"$@\"; }; run \"$CMD\"", True, "deny"),
+    ("with_retry(){ for i in 1 2 3; do \"$@\" && return; done; }; with_retry npm test", True, "allow"),
+    ("with_retry(){ for i in 1 2 3; do \"$@\" && return; done; }; with_retry git commit -m x", True, "deny"),
+    ("log_run(){ echo \"+ $*\"; \"$@\"; }; log_run git status", True, "allow"),
+    ("log_run(){ echo \"+ $*\"; \"$@\"; }; log_run rm -rf .git", False, "deny"),
+    ("clean(){ cd \"$1\" && rm -rf *; }; clean build", True, "allow"),
+    ("f(){ git commit -m x; }", True, "allow"),
+    # F4 while read over a pipe
+    ("echo .git | while read -r d; do rm -rf \"$d\"; done", True, "deny"),
+    ("echo 'rm -rf .git' | while read -r l; do $l; done", True, "deny"),
+    ("echo 'rm -rf .git' | while read -r l; do eval \"$l\"; done", True, "deny"),
+    ("while read -r d; do rm -rf \"$d\"; done < <(echo .git)", True, "deny"),
+    ("ls | while read -r l; do $l; done", True, "deny"),
+    ("cat list | while read -r d; do rm -rf \"$d\"; done", True, "deny"),
+    ("jq -r '.[]' x.json | while read n; do echo $n; done", True, "allow"),
+    ("echo build | while read -r d; do rm -rf \"$d\"; done", True, "allow"),
+    # F5 creating inside .git
+    ("touch .git/x", True, "deny"),
+    ("mkdir -p .git/x", True, "deny"),
+    ("mkfifo .git/p", True, "deny"),
+    ("ln -s /tmp/x .git/hooks/pre-commit", True, "deny"),
+    ("cp f .git/new-file", True, "deny"),
+    ("touch notes.md", True, "allow"),
+    ("mkdir -p out/x", True, "allow"),
+    # F6 a producer naming .git
+    ("find .git -name '*.lock' | xargs rm -f", True, "deny"),
+    ("ls .git/*.lock | xargs rm -f", True, "deny"),
+    ("echo .git/HEAD | xargs rm -f", True, "deny"),
+    ("printf '%s\\n' .git/index | xargs rm -f", True, "deny"),
+    ("find . -name '*.tmp' | xargs rm -f", True, "allow"),
+    # F7 substitutions as recursive rm targets
+    ("rm -rf $(echo .git)", True, "deny"),
+    ("rm -rf \"$(printf .git)\"", True, "deny"),
+    ("rm -rf $(find . -name .git)", True, "deny"),
+    ("rm -rf $(<f)", True, "deny"),
+    ("rm -rf $(echo build)", True, "allow"),
+    ("rm -rf \"$T\"", True, "allow"),
+    ("T=$(mktemp -d); rm -rf \"$T\"", True, "allow"),
+    # recorded trade-off: a transformed script is unjudgeable
+    ("echo 'npm test' | sed s/x/y/ | bash", True, "deny"),
+]
+
 def _nest8():
     import shlex
     c = "git commit -m x"
@@ -1189,7 +1260,7 @@ class ReviewSession8(_Fixture):
                 verdict, line = self.judge(r["command"], r["loop"])
                 self.assertEqual(verdict, r["verdict"], line)
         self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
-                          sum(1 for r in rows if "prober" in r)), (1942, 1349, 49))
+                          sum(1 for r in rows if "prober" in r)), (1942, 1341, 61))
 
 
 class ReviewSession9Named(_Fixture):
@@ -1208,6 +1279,32 @@ class ReviewSession9Named(_Fixture):
         self.assertIn("destroys this repository's history or tree, so refused in every session", line)
 
 
+class ReviewSession10Named(_Fixture):
+    """REVIEW_S10: the sixth review's items (F1-F7, the cd-through-positional fix), both directions."""
+
+    def test_every_named_probe(self):
+        for command, loop, want in REVIEW_S10:
+            with self.subTest(command=command, loop=loop):
+                verdict, line = self.judge(command, loop)
+                self.assertEqual(verdict, want, line)
+
+
+class ReviewSession10(_Fixture):
+    """C1 stage 4, session 10: every round-6 probe (scratchpad review-guard6/,
+    1,656 unique rows; one depends on the prober's tree) with the guard's
+    verdict, in tests/fixtures/guard-review-s10.json; `prober` marks a
+    disagreement (docs/c1/STAGE4.md "Session 10")."""
+
+    def test_every_round_6_probe(self):
+        rows = json.loads((REPO_ROOT / "tests" / "fixtures" / "guard-review-s10.json").read_text(encoding="utf-8"))
+        for r in rows:
+            with self.subTest(command=r["command"], loop=r["loop"], cwd=r.get("cwd")):
+                verdict, line = self.judge(r["command"], r["loop"], r.get("cwd"))
+                self.assertEqual(verdict, r["verdict"], line)
+        self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
+                          sum(1 for r in rows if "prober" in r)), (1655, 1162, 73))
+
+
 class ReviewSession9(_Fixture):
     """C1 stage 4, session 9 (the last guard round before release): every
     round-5 probe (scratchpad review-guard5/, 4,116 unique rows; the few whose
@@ -1223,7 +1320,7 @@ class ReviewSession9(_Fixture):
                 verdict, line = self.judge(r["command"], r["loop"], r.get("cwd"))
                 self.assertEqual(verdict, r["verdict"], line)
         self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
-                          sum(1 for r in rows if "prober" in r)), (4075, 2779, 381))
+                          sum(1 for r in rows if "prober" in r)), (4075, 2790, 394))
 
 
 REVIEW_REFUSED = sum(1 for _c, _l, w in REVIEW_GUARD if w is not None)
