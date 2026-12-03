@@ -263,6 +263,9 @@ class ReviewR1(unittest.TestCase):
             scripts.mkdir()
             for name in ("enrich-project.py", "phasekit-launch.py"):
                 shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
+            # C1: the runner harness the installer loads is the engine's package
+            shutil.copytree(REPO_ROOT / "phasekit_core", Path(tmp) / "phasekit_core",
+                            ignore=shutil.ignore_patterns("__pycache__"))
             # run as a script, as the engine is: its own load caches nothing
             proc = subprocess.run(["python3", str(scripts / "enrich-project.py"), "--help"],
                                   capture_output=True, text=True, cwd=tmp,
@@ -270,13 +273,18 @@ class ReviewR1(unittest.TestCase):
                                        if k != "PYTHONDONTWRITEBYTECODE"})
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse((scripts / "__pycache__").exists())
+            self.assertFalse((Path(tmp) / "phasekit_core" / "__pycache__").exists())
 
     def test_a_missing_module_is_named(self):
         import shutil
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            shutil.copy2(REPO_ROOT / "scripts" / "enrich-project.py", Path(tmp) / "e.py")
-            proc = subprocess.run(["python3", str(Path(tmp) / "e.py"), "--help"],
+            (Path(tmp) / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "enrich-project.py", Path(tmp) / "scripts" / "e.py")
+            # C1: the package is there (the runner harness), the launcher is not
+            shutil.copytree(REPO_ROOT / "phasekit_core", Path(tmp) / "phasekit_core",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            proc = subprocess.run(["python3", str(Path(tmp) / "scripts" / "e.py"), "--help"],
                                   capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("cannot load the launcher module", proc.stderr)

@@ -301,8 +301,10 @@ class OneComposer(Fixture):
         self.assertIn("__pk_cmd='bash scripts/phasekit-verify.sh --fast'\n", b[-1])
 
     def test_every_gate_path_goes_through_the_harness(self):
-        src = ENRICH.read_text()
+        # C1: the harness is phasekit_core/runner.py; the installer composes no docker run
+        src = (REPO_ROOT / "phasekit_core" / "runner.py").read_text()
         self.assertEqual(src.count('"docker", "run"'), 1, "runner_argv is the one composer")
+        self.assertNotIn('"docker", "run"', ENRICH.read_text())
         body = src[src.index("def run_upgrade_gate("):src.index("def run_project_gate(")]
         self.assertIn("return run_project_gate(", body)
         pin = PIN_TOOL.read_text()

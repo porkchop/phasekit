@@ -323,8 +323,9 @@ def _alive(pid):
 
 class Tiers(unittest.TestCase):
     def test_p90_is_the_loops_nearest_rank(self):
-        loop = LOOP.read_text()
-        self.assertIn("((length * 9) + 9) / 10 | floor) - 1", loop)
+        # C1: the loop's P90 is phasekit_core/ledger.py cost_p90
+        loop = (REPO_ROOT / "phasekit_core" / "ledger.py").read_text()
+        self.assertIn("idx = ((len(nums) * 9) + 9) // 10 - 1", loop)
         for n in range(1, 25):
             vals = list(range(n, 0, -1))
             with self.subTest(n=n):
@@ -381,9 +382,10 @@ class Tiers(unittest.TestCase):
         self.assertIn("cannot be read", t["reason"])
 
     def test_the_constants_are_the_loops(self):
-        loop = LOOP.read_text()
-        self.assertIn('VERIFY_BUDGET_SECONDS="${PHASEKIT_VERIFY_BUDGET_SECONDS:-'
-                      f'{T.PER_COMMIT_BUDGET_S}}}"', loop)
+        # C1: the loop's constants are phasekit_core's (loop.main, cli.phasekit_verify)
+        loop = "".join((REPO_ROOT / "phasekit_core" / f).read_text() for f in ("loop.py", "cli.py"))
+        self.assertIn('v = os.environ.get("PHASEKIT_VERIFY_BUDGET_SECONDS", "") or '
+                      f'"{T.PER_COMMIT_BUDGET_S}"', loop)
         self.assertIn(f"longer than a tool call may run ({T.TOOL_LIMIT_S} s)", loop)
         self.assertEqual(T.FULL_BUDGET_SHARE, 0.25)
 

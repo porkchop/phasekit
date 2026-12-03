@@ -576,8 +576,10 @@ class OneComposer(Fixture):
         self.assertEqual(land[land.index("--memory") + 1], "8g", "the landing is bounded too")
         self.assertEqual(land[land.index("--memory-swap") + 1], "8g", "no swap past the bound")
         self.assertEqual(land[land.index("--pids-limit") + 1], "4096")
-        src = ENRICH.read_text()
+        # C1: the harness is phasekit_core/runner.py; the installer composes no docker run
+        src = (REPO_ROOT / "phasekit_core" / "runner.py").read_text()
         self.assertEqual(src.count('"docker", "run"'), 1, "runner_argv is the one composer")
+        self.assertNotIn('"docker", "run"', ENRICH.read_text())
         body = src[src.index("def _run_land("):src.index("def _dirty_state(")]
         self.assertIn("runner_argv(", body)
         self.assertIn("_supervise(", body)
