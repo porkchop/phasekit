@@ -319,3 +319,46 @@ vendored `Ran 323 — OK (skipped=19)`, pinned `Ran 323 — OK (skipped=19)`. `t
 `enrich-project.py --self-check` run after this record's commit (no new file).
 
 **Size.** `wc -l phasekit_core/*.py` 11,819 (session 5: 11,619); code-only 9,235 (+148).
+
+## Session 7: the third review of the guard
+
+A third fresh prober fed about 99 new bypass shapes and 47 ordinary commands to the guard at 66a0cbf. Results:
+0 ordinary commands wrongly refused, and 31 bypasses wrongly allowed. 24 of the 31 had one root cause.
+
+**Root cause.** Variable resolution lived in two places. Session 6 taught `cd_target` and `redirect_writes_git`
+the walk's variables (`resolve_vars`), but `rm_destroys_repo` (through `empty_unset`) and `writes_git_dir`
+never consulted them. So `D=.git; rm -rf $D` was judged as the literal `$D`, in every session.
+
+**The fix.** There is now ONE resolution path: `resolve_vars`, called by cd targets, redirect targets, rm targets
+(before `empty_unset`) and `writes_git_dir`. Every `GIT_DIR_WRITERS` argument goes through `writes_git_dir`.
+
+| # | Finding | Commit | Regression test |
+|---|---|---|---|
+| 1 | BLOCKER: variable resolution in two places. Fix: one path, plus what the walk tracks: `export`/`declare`/`local`/`readonly`/`typeset` (the `DeclClause`), `+=`, arrays as `${a[N]}`, `read NAME <<< W`, `printf -v NAME`, one level of `${!ref}`; a `for` variable, `mapfile`/`readarray`/`getopts` names and anything it cannot name are unknown | c80f7eb | `test_hook_corpus.ReviewSession7` (r1_var, r1_writers, r1_confirm rows) |
+| 2 | MAJOR: an xargs `-I`/`-i`/`--replace` placeholder in git's subcommand slot | c80f7eb | `ReviewSession7` (r1_git rows) |
+| 3 | MAJOR: `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` on a git command (an assignment prefix, an `env` argument, or an `export` earlier in the command) are refused under the loop; `GIT_PAGER=cat git log` is unchanged | c80f7eb | `ReviewSession7` (r1_git rows) |
+| 4 | MAJOR: archive extractors join `GIT_DIR_WRITERS` — `tar`/`gtar`/`bsdtar` (extract mode: `-C`/`--directory` and the member paths named under it; create, append or update mode: the `-f` archive), `unzip -d`, `cpio -i … -D`, `7z`/`7za`/`7zr -o`, `zip` (the archive) | c80f7eb | `ReviewSession7` (r1_tar, r1_writers rows) |
+| 5 | Every round-3 probe as a corpus row | c80f7eb | `REVIEW_S7` |
+| 6 | This section | the record commit | — |
+
+Notes:
+- **Unresolvable targets stay allowed.** A name the walk cannot name becomes `$__unknown`, and `empty_unset`
+  leaves that marker in place, so `T=$(mktemp -d); …; rm -rf "$T"` is unchanged. Without this, `"$T"/*` would
+  have read as `/*`.
+- **One contradictory row.** `r1_writers.json` listed `tar xf /tmp/x.tar -C .git` as allowed, while
+  `r1_tar.json` and the triage list it as refused. The corpus follows the triage (refused).
+- **`zip` is judged only by its archive path.**
+
+**Corpus.**
+- `REVIEW_S7`: 147 rows (comment rows and one duplicate dropped), **94 refused and 53 allowed**.
+- Re-run on the prober's own sets with their fixture: 0 mismatches, counting the `tar` row by the triage.
+- Earlier rows unchanged: the 411 old answers, `REVIEW_GUARD` 102 and `REVIEW_S6` 67. The session-6 reviewer's
+  346 probes re-run as 345 matching plus the one by-design quoted-brace row; the 25 `ord.txt` probes are all
+  allowed.
+
+**Verification (session 7).** The gate modules (`test_hook_corpus test_guard_scope test_loop_owns_commits
+test_boundary_state test_turn_c1`): vendored `Ran 270 — OK (skipped=19)`, pinned `Ran 270 — OK (skipped=19)`. The
+whole suite once: `Ran 1944 tests in 1222.386s — OK (skipped=28)`. `enrich-project.py --self-check` run after this
+record's commit (no new file).
+
+**Size.** `wc -l phasekit_core/*.py` 12,043 (session 6: 11,819); code-only 9,432 (+197).
