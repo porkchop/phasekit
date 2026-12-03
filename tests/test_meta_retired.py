@@ -61,7 +61,8 @@ class TheMetaPairIsArchived(unittest.TestCase):
         self.assertEqual(hits, [])
 
     def test_the_loop_reads_one_plan(self):
-        src = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
+        # C1: the plan reader is phasekit_core/plan.py (_phase_plan_py's heredoc, verbatim)
+        src = (REPO_ROOT / "phasekit_core" / "plan.py").read_text()
         body = src.split("def plan_file():", 1)[1].split("\n\n", 1)[0]
         self.assertIn('"docs/PHASES.md"', body)
         self.assertNotIn("META", body)

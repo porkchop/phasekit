@@ -131,9 +131,15 @@ class WhatUnderTheLoopMeans(L._GuardBase):
         self.assertEqual(self.guard("git push origin operator-x", loop=False)[0], 0)
 
     def test_the_loop_exports_both_before_its_first_model_turn(self):
-        text = L.LOOP.read_text()
-        first_turn = text.index('run_once "$PROMPT_FILE" "new"')
-        for var in ('export PHASEKIT_ARTIFACTS_DIR=', 'export PHASEKIT_ITER_MARKER='):
+        # C1 stage 2: judged on phasekit_core's loop (main exports the first,
+        # _body the second, both before the first turn's run_once).
+        import inspect
+        import sys
+        sys.path.insert(0, str(L.REPO_ROOT))
+        from phasekit_core import loop as core_loop
+        text = inspect.getsource(core_loop.main) + inspect.getsource(core_loop._body)
+        first_turn = text.index("rc = run_once(S.PROMPT_FILE, mode, iteration, retries_used)")
+        for var in ('os.environ["PHASEKIT_ARTIFACTS_DIR"] =', 'os.environ["PHASEKIT_ITER_MARKER"] ='):
             self.assertIn(var, text)
             self.assertLess(text.index(var), first_turn, var)
 

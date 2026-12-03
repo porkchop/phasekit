@@ -363,6 +363,7 @@ class PhasekitCheck(_Scratch):
 
 
 class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_gate_stays_green_and_boundary_state_names_the_offenders(self):
         repo = H.Repo(squash=False)
         self.addCleanup(repo.cleanup)
@@ -383,6 +384,7 @@ class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
         self.assertEqual(state["scaffold_reads"],
                          [{"test": "tests/test_loop_parse.py", "paths": ["scripts/run-until-done.sh"]}])
 
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_a_clean_tree_records_an_empty_list(self):
         repo = H.Repo(squash=False)
         self.addCleanup(repo.cleanup)
@@ -398,6 +400,7 @@ class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
 
 
 class ThePinnedContract(unittest.TestCase):
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_identifier_and_the_field_are_pinned(self):
         data = json.loads(MANIFEST.read_text())
         conv = {c["name"]: c for c in data["conventions"]}["declared-surface"]

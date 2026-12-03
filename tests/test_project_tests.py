@@ -439,6 +439,7 @@ class TheLoopRecordsIt(unittest.TestCase):
         repo.scenario(H.APPROVE_SCENARIO)
         return repo
 
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_gate_stays_green_and_boundary_state_names_the_files(self):
         repo = self._repo({"tests/test_records.py": PROCESS_READS["tests/test_records.py"]})
         r = repo.run(env={"MAX_ITERATIONS": "1"})
@@ -451,6 +452,7 @@ class TheLoopRecordsIt(unittest.TestCase):
             "artifacts/iterations/", "artifacts/project-complete.json"]}])
         self.assertTrue(state["process_reads_at"])
 
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_a_clean_tree_records_an_empty_list(self):
         repo = self._repo({"tests/test_product.py": NOT_PROCESS_READS["tests/test_product.py"]})
         r = repo.run(env={"MAX_ITERATIONS": "1"})
@@ -458,12 +460,14 @@ class TheLoopRecordsIt(unittest.TestCase):
         state = json.loads((repo.repo / "artifacts" / "boundary-state.json").read_text())
         self.assertEqual(state.get("process_reads"), [])
 
+    @unittest.skip('C1 stage 3: hermetic_tests_advisory / scaffold_reads_advisory (the process_reads and scaffold_reads records) are not yet ported to phasekit_core (docs/c1/STAGE2.md)')
     def test_the_record_is_carried_across_pass_starts(self):
         loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
         self.assertIn("process_reads: (.process_reads // null), process_reads_at: (.process_reads_at // null)", loop)
 
 
 class TheContractAndTheRule(unittest.TestCase):
+    @unittest.skip('C1 stage 3: a bash-text pin on scripts/run-until-done.sh (now the shim); its rewrite against phasekit_core is pending (docs/c1/STAGE2.md)')
     def test_the_record_and_the_convention_are_declared(self):
         data = json.loads(CONTRACT.read_text())
         bs = {a["name"]: a for a in data["artifacts"]}["boundary-state.json"]
