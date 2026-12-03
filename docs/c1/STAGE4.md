@@ -233,3 +233,89 @@ the drop (capabilities, contract text, fixtures) is a2795cb.
 - **Tag v1.0.0, the bed run, the pilot** (design §9); the pilot week counts guard refusals by reason.
 - Open question carried: `JQ_PARSE_RC = 5` is jq 1.7+/1.8's parse-error status (this host: jq 1.8.1 → 5); jq 1.6
   exited 2. The image pins jq 1.7.1 — confirm 5 in the image during the image rebuild.
+
+## Session 6: the second review of the fix diff
+
+A fresh reviewer read 6a78405..1aacfd5. T1–T8 and L1–L6 were confirmed FIXED. G1/G3/G4/G5 were closed only for the
+literal spellings the first reviewer typed: 37 of 334 probes were wrongly allowed, and 0 ordinary-work shapes were
+wrongly refused (probe harness: scratchpad `review-s5/`). 6f78dbe, by the coordinator, registered this record in
+the manifest. The session-6 commits are on top of it.
+
+| # | Finding | Commit | Regression test |
+|---|---|---|---|
+| 1 | G5 class (MAJOR, every session): a lost cwd, plus `~-`, `$OLDPWD/<rest>`, `"$OLDPWD"/`, `${OLDPWD:-x}`, `$OLDPWD/sub/..` | 68aa523 | `test_hook_corpus.ReviewSession6` (rows 1) |
+| 2 | G4: `>& word` / `N>& word` is a file write | 68aa523 | `ReviewSession6` (rows 2) |
+| 3 | G4: a redirect target with an expansion; assignments tracked; `$(…)`/backtick targets refused | 68aa523 | `ReviewSession6` (rows 3) |
+| 4 | G1×G4: redirect words are brace-expanded | 68aa523 | `ReviewSession6` (rows 4) |
+| 5 | G4: `rm`/`unlink` and in-place replacers (`gzip`, `xz`, `bzip2`, `zstd`, `patch`) | 68aa523 | `ReviewSession6` (rows 5) |
+| 6 | G3: clustered `exec -ca` / `-cla` | 68aa523 | `ReviewSession6` (rows 6) |
+| 7 | G4: `mv`/`cp -t DIR` is the destination | 68aa523 | `ReviewSession6` (rows 7) |
+| 8 | L1 collateral: TERM during the exit trap; TERM while a git child runs | 751c695 | `test_boundary_state.ReviewSession6Term` (2) |
+| 9 | T1: one message for a GREEN served gate on a moved tree | 751c695 | `test_turn_c1.ReviewTurnFixes.test_edits_made_while_a_served_gate_runs_survive_and_land` (asserts the line) |
+| 10 | T4: a swept request gives up at once | 751c695 | `test_turn_c1.ReviewTurnFixes.test_a_swept_request_gives_up_at_once` |
+| 11 | Contract: `PHASEKIT_LAND_TIMEOUT_SECONDS` `default` back to `"3600"` | 751c695 | `test_interface_manifest`, `test_declared_contract` |
+
+What each fix is (`phasekit_core/hooks.py` unless named):
+
+1. **The walk tracks shell variables.** `State.vars` holds each `NAME=value` with no command (a value it cannot
+   name is marked unknown). `resolve_vars` substitutes PWD, OLDPWD and those names; an unknown one becomes
+   `$__unknown`, never the hook's own environment. `cd_target` follows `-`, `~-`, the OLDPWD spellings and the
+   assigned names; anything else it cannot follow drops the cwd. `rm_destroys_repo` refuses a relative target
+   with a `.git` component or a glob when the cwd is lost ("from a directory the guard cannot follow: it may be
+   this repository's"). This applies in every session, like the rest of the destructive rule. `cd $D; rm -rf build`
+   stays allowed.
+2. **`>&`.** A `>&` whose word is not an integer and not `-` is a file write (bash treats `>& word` as
+   `&> word`). `2>&1`, `>&2` and `3>&-` are unchanged.
+3. **`redirect_writes_git`, for a non-literal target.** It substitutes what the walk can name. A fully resolved
+   target is judged as a path. Otherwise any literal `.git` component is a write, whatever the prefix. A
+   command substitution or backtick cannot be judged and is refused under the loop. `> "$TMPDIR/x"`, `> $OUT`,
+   `> out/$name.log` and `d=out; … > $d/HEAD` stay allowed.
+4. **Brace expansion on redirect words.** A redirect word is brace-expanded first. One word is judged. Two or
+   more words are allowed, because bash refuses the redirection ("ambiguous redirect") and writes nothing; this
+   corrects two first-round answers the reviewer flagged, `> .git/HEAD{,}` and `> .git/{HEAD,}`.
+5. **`GIT_DIR_WRITERS` gains** `rm`, `unlink`, `gzip`/`gunzip`, `xz`/`unxz`, `bzip2`/`bunzip2`, `zstd`/`unzstd`
+   and `patch`. The compressors judge their FILE operands unless they write to stdout or only test or list
+   (`-c`/`-t`/`-l`); an `-o` output always counts. `patch` judges its ORIGFILE operand and `-o`. Under the loop,
+   `rm -f .git/index.lock` is now refused too (a `.git` write).
+6. **`exec`.** An option cluster containing `a` takes the next word as the name.
+7. **`-t DIR`.** It is the destination for `mv`: `_t_dirs` plus the operands. `cp` already used `_target_dir`.
+8. **The TERM machinery moved to `ctx`.** It lives in `ctx` as `TERM`, `on_sigterm` and `LoopTerm`; `loop`
+   re-exports `LoopTerm`. `exit_trap` sets `fired` at entry, so a TERM during a normal exit is ignored. `ctx.git`
+   defers a TERM while its child runs and raises `LoopTerm` once the child has returned. Tested with a git alias
+   child that finishes its write before the loop exits.
+9. **One GREEN message.** `gate.py` sets `S.LAND_MOVED`. When the tree moved, the GREEN line reads "GREEN, not
+   reused — the tree changed while the gate ran, so the landing runs its own gate. Stop editing, then call
+   `phasekit land` again".
+10. **Swept requests.** If the client's request and response are both gone and the serving nonce changed, a
+    newer turn swept the request. The client exits 2 at once ("belonged to a turn that has ended").
+11. **Contract.** `"default": "3600"`, as at 6a78405. Both defaults stay named in `semantics`.
+
+**DECLINE with record: an edit reverted before the served gate ends.** The model edits a file while a served gate
+runs, then puts it back byte for byte before the gate finishes. The footprint snapshot and the memo never see it:
+before == after, and the memo keys the staged tree, which is unchanged. Not fixed, because nothing is lost or
+misjudged. The tree the memo vouches for IS the tree on disk at the end of the gate, and a green verdict reused
+for it is a green verdict for those exact bytes. Catching it would need a file-event watch over the whole tree
+for the gate's duration, a new mechanism outside C1's scope. The landing gate (no model alive) remains the
+judgement of record.
+
+**Not changed, with record: ``$'\x7b'git,push}``.** The reviewer expected a refusal, but it stays allowed. The
+`{` is quoted (ANSI-C), so bash performs no brace expansion: the command word is the literal `{git,push}`, which
+runs nothing (command not found). It is pinned as an allowed `REVIEW_S6` row.
+
+**Corpus.**
+- All 411 old answers are unchanged (`BashCorpus`, `DeclaredChanges`, `Row1300` unmodified).
+- First-round `REVIEW_GUARD`: 102 rows, all unchanged.
+- New `REVIEW_S6`: 67 rows, 44 refused and 23 allowed.
+- The reviewer's whole probe set re-run (346 rows: `probes.json` 313 + `probes2.json` 27 + `probes3.json` 6):
+  277 refused as expected, 68 allowed as expected, and 1 mismatch, the quoted-brace row above (expected deny, by
+  design allowed).
+- Wrongly refused: 0.
+- The 25 ordinary-work probes (`review-guard/ord.txt`): all allowed.
+
+**Verification (session 6).** Host, `PHASEKIT_SHFMT` = the v3.15.0 amd64 binary. The gate modules
+(`test_hook_corpus test_guard_scope test_loop_owns_commits test_boundary_state test_turn_c1 test_deadline_watchdog`):
+vendored `Ran 323 — OK (skipped=19)`, pinned `Ran 323 — OK (skipped=19)`. `test_interface_manifest`,
+`test_declared_contract`: OK. The whole suite once: `Ran 1943 tests in 1222.634s — OK (skipped=28)`.
+`enrich-project.py --self-check` run after this record's commit (no new file).
+
+**Size.** `wc -l phasekit_core/*.py` 11,819 (session 5: 11,619); code-only 9,235 (+148).
