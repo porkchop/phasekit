@@ -4062,6 +4062,7 @@ ALWAYS_INSTALLED_FILE_PATHS = (
     "phasekit_core/commit.py",
     "phasekit_core/ctx.py",
     "phasekit_core/gate.py",
+    "phasekit_core/hooks.py",
     "phasekit_core/journal.py",
     "phasekit_core/jsonio.py",
     "phasekit_core/landing.py",

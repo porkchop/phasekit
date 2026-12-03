@@ -44,10 +44,12 @@ TARGETS=("$@")
 # v0.19.5: the learnings rotation, on the image's python3.
 # v0.23.0: the UI checks' fixture set, in the image's pinned browser, axe-core
 # and reference font (the only place its browser tier runs).
+# C1 stage 3: the command guard's corpus on the image's pinned shfmt.
 [[ ${#TARGETS[@]} -gt 0 ]] || TARGETS=("tests.test_boundary_state" "tests.test_loop_owns_commits"
   "tests.test_guard_scope" "tests.test_scaffold_reads" "tests.test_declared_surface"
   "tests.test_engine_outside" "tests.test_multiphase_invariance" "tests.test_project_tests"
-  "tests.test_adopted_checks" "tests.test_learnings_budget" "tests.test_ui_check")
+  "tests.test_adopted_checks" "tests.test_learnings_budget" "tests.test_ui_check"
+  "tests.test_hook_corpus")
 
 command -v docker >/dev/null 2>&1 || { echo "verify-in-container: docker not found" >&2; exit 2; }
 docker image inspect "$IMAGE_NAME" >/dev/null 2>&1 || {
@@ -76,6 +78,17 @@ fi
 # The reserved-word regression (v0.14.11): a modern jq accepts `$label`.
 if ! jq -n --arg label x '{l: $label}' >/dev/null 2>&1; then
   echo "verify-in-container: FAIL — the image's jq rejects \$label as a variable (jq 1.6 behaviour)" >&2
+  exit 3
+fi
+# C1 stage 3: the command guard's parser is pinned (.devcontainer/Dockerfile
+# SHFMT_VERSION); without it the guard refuses every command under the loop
+# and its corpus tests SKIP — a green run that checked nothing — so an image
+# built before the pin, or with another shfmt, is stale: rebuild it.
+want_shfmt="$(sed -n 's/^ARG SHFMT_VERSION=//p' /workspace/.devcontainer/Dockerfile | head -1)"
+got_shfmt="$(shfmt --version 2>/dev/null || true)"
+echo "verify-in-container: shfmt ${got_shfmt:-none} (pinned: v$want_shfmt)"
+if [ -z "$want_shfmt" ] || [ "$got_shfmt" != "v$want_shfmt" ]; then
+  echo "verify-in-container: FAIL — the image's shfmt is not the pinned one (rebuild the image: .devcontainer/Dockerfile pins SHFMT_VERSION)" >&2
   exit 3
 fi
 # v0.19.3: the browser is pinned (.devcontainer/Dockerfile CHROMIUM_VERSION);

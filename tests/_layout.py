@@ -115,13 +115,15 @@ class Layout:
 
     def put_plugin(self):
         """The engine's plugin (pinned runs pass it with --plugin-dir) and the
-        hooks and agents its links point at — the shipped bytes."""
-        for rel in ("plugin", ".claude/hooks", ".claude/agents"):
+        hooks, agents and (C1 stage 3) hooks package its links point at — the
+        shipped bytes."""
+        for rel in ("plugin", ".claude/hooks", ".claude/agents", "phasekit_core"):
             dest = self.engine / rel
             if dest.exists():
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(REPO_ROOT / rel, dest, symlinks=True)
+            shutil.copytree(REPO_ROOT / rel, dest, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     # -- placing engine files --------------------------------------------
     def path(self, rel):

@@ -354,12 +354,12 @@ hooks:
     path: .claude/hooks/require-verdict.sh
     required: false
     ownership: scaffold
-    # Stop hook: refuses to let an autonomous iteration end without a verdict
-    # artifact. Answers the incident where three consecutive sessions ended
-    # their own turn while their background work was still running, committed
-    # nothing, and left a growing dirty tree. Bounded (2 blocks per iteration),
-    # inert outside the loop and on the happy path, and never satisfied by an
-    # artifact left over from a previous iteration.
+    # RETIRED (C1 stage 3, design 1.1): was the Stop hook that refused to let
+    # an autonomous iteration end without a verdict artifact. The verdict is
+    # the turn's structured output now; the file is an unwired no-op (exit 0)
+    # so a project whose settings still name it is never blocked. Still
+    # installed: the installer tests use it as their scaffold-hook fixture
+    # (dropping it is the release's, with those fixtures).
 
   wrapup-nudge:
     path: .claude/hooks/wrapup-nudge.sh
@@ -601,6 +601,11 @@ files:
   phasekit_core/gate.py:
     ownership: scaffold
 
+  phasekit_core/hooks.py:
+    ownership: scaffold
+    # C1 stage 3: the hooks as one module (command guard on shfmt's AST,
+    # wrap-up nudge, the plugin's dispatcher duties and guard probe).
+
   phasekit_core/journal.py:
     ownership: scaffold
 
@@ -650,6 +655,11 @@ files:
     # the C1 stage 2 porting record (the turn, the modes, the re-entries,
     # `phasekit land`; the LAYOUT_MODULES classification). Engine-side only.
 
+  docs/c1/STAGE3A.md:
+    ownership: scaffold-internal
+    # the C1 stage 3 part A record (hooks.py on shfmt, the hook corpus, the
+    # retirements, the push-credential scrub). Engine-side only.
+
   # --- the engine outside the repository (v0.19.0): engine-only, never
   # installed into a project (a pinned project runs them from the engine
   # store; a vendored one keeps its vendored scripts) ---
@@ -686,6 +696,11 @@ files:
   plugin/agents:
     ownership: scaffold-internal
     # a link to .claude/agents: the agents have one source.
+
+  plugin/phasekit_core:
+    ownership: scaffold-internal
+    # C1 stage 3: a link to the engine's phasekit_core package — the hooks
+    # module run-hook.sh dispatches into (a plugin cache copy carries it).
 
   # --- scaffold (copied verbatim downstream) ---
   CONTINUE_PROMPT.txt:

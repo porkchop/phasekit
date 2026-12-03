@@ -50,13 +50,28 @@ _spec.loader.exec_module(H)
 RULE = "The loop owns every commit"
 SCRATCH = "artifacts/scratch/"
 
+# C1 stage 3: the guard is phasekit_core/hooks.py and parses with shfmt
+# (mvdan/sh v3.15.0). Its facts need the parser; without one the guard
+# refuses every command under the loop (tests/test_hook_corpus.py proves it),
+# so these tests SKIP rather than pass for the wrong reason.
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import hooks as HOOKS  # noqa: E402
+SHFMT = HOOKS.shfmt_path()
+NEEDS_SHFMT = ("C1 stage 3: the command guard parses with shfmt (mvdan/sh v3.15.0) and neither PHASEKIT_SHFMT "
+               "nor PATH provides it — set PHASEKIT_SHFMT=<path> or install shfmt to run the guard's facts")
+NO_SHFMT = {"PHASEKIT_SHFMT": "/nonexistent/shfmt"}     # set but unusable: no parser, never a PATH fallback
+
 
 # ---------------------------------------------------------------------------
 # 1. the command guard
 # ---------------------------------------------------------------------------
 
 class _GuardBase(unittest.TestCase):
+    needs_shfmt = True
+
     def setUp(self):
+        if self.needs_shfmt and SHFMT is None:
+            self.skipTest(NEEDS_SHFMT)
         self.tmp = Path(tempfile.mkdtemp(prefix="pk-guard-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.proj = self.tmp / "proj"
@@ -315,6 +330,11 @@ class GuardOutsideTheLoop(_GuardBase):
 
 
 class GuardFailsOpenNarrowly(_GuardBase):
+    """C1 stage 3: what stands in when the parse cannot run is now split by
+    session — under the loop nothing does (fail-closed, design 5); in an
+    interactive session the regex does. Runs without shfmt."""
+    needs_shfmt = False
+
     def _no_python_path(self):
         bindir = self.tmp / "bin"
         bindir.mkdir()
@@ -324,16 +344,34 @@ class GuardFailsOpenNarrowly(_GuardBase):
                 os.symlink(src, bindir / tool)
         return str(bindir)
 
-    def test_without_python3_a_regex_stands_in(self):
+    # C1 stage 3 (rewrites test_without_python3_a_regex_stands_in): the hooks
+    # are Python, so without python3 nothing can judge — under the loop every
+    # command is refused, naming the cause; an interactive session is not
+    # wedged (C1-DEVIATION 9: no regex stands in there without python3).
+    def test_without_python3_the_loop_refuses_and_a_human_is_not_wedged(self):
         path = self._no_python_path()
-        self.assertEqual(self.guard("git commit -m x", path=path)[0], 2)
-        self.assertEqual(self.guard("git push --force", loop=False, path=path)[0], 2)
-        self.assertEqual(self.guard("git status", path=path)[0], 0)
+        for c in ("git commit -m x", "git status"):
+            with self.subTest(command=c):
+                rc, err = self.guard(c, path=path)
+                self.assertEqual(rc, 2)
+                self.assertIn("cannot judge this command", err)
         self.assertEqual(self.guard("git commit -m x", loop=False, path=path)[0], 0)
 
     def test_an_unparseable_command_falls_back_not_open(self):
-        rc, _ = self.guard("echo 'unbalanced ; git commit -m x")
+        rc, err = self.guard("echo 'unbalanced ; git commit -m x", env=None if SHFMT else NO_SHFMT)
         self.assertEqual(rc, 2)
+        self.assertIn("cannot judge this command", err)
+
+    def test_without_shfmt_the_loop_refuses_every_command_and_says_why(self):
+        for c in ("git status", "ls", "git commit -m x"):
+            with self.subTest(command=c):
+                rc, err = self.guard(c, env=NO_SHFMT)
+                self.assertEqual(rc, 2, c)
+                self.assertIn("shfmt is not installed", err)
+                self.assertEqual(len([ln for ln in err.splitlines() if ln.strip()]), 1, err)
+        self.assertEqual(self.guard("git status", loop=False, env=NO_SHFMT)[0], 0)
+        self.assertEqual(self.guard("git commit -m x", loop=False, env=NO_SHFMT)[0], 0)
+        self.assertEqual(self.guard("git reset --hard", loop=False, env=NO_SHFMT)[0], 2)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +411,8 @@ class EveryPromptStatesTheRule(unittest.TestCase):
         self.assertIn(RULE, verdict)
 
     def test_the_wrapup_nudge(self):
-        self.assertIn("The loop owns every commit", (REPO_ROOT / ".claude/hooks/wrapup-nudge.sh").read_text())
+        # C1 stage 3: the nudge's text is phasekit_core/hooks.py's.
+        self.assertIn("The loop owns every commit", HOOKS.WRAPUP_MESSAGE)
 
     def test_no_prompt_or_recovery_path_tells_the_model_to_run_a_git_write(self):
         corpus = {rel: (REPO_ROOT / rel).read_text() for rel in self.FILES}
@@ -1341,8 +1380,12 @@ class ContractPins(unittest.TestCase):
                     self.assertIn(marker, (REPO_ROOT / rel).read_text())
 
     def test_the_guard_reads_stdin_first(self):
-        text = HOOK.read_text()
-        self.assertLess(text.index('_payload="$(cat'), text.index('_payload="${CLAUDE_TOOL_INPUT'))
+        # C1 stage 3: phasekit_core/hooks.py — run_hook drains stdin, and
+        # guard_main reads CLAUDE_TOOL_INPUT only when that was empty.
+        import inspect
+        self.assertIn("raw = _drain()", inspect.getsource(HOOKS.run_hook))
+        self.assertIn('payload = raw if raw else os.environ.get("CLAUDE_TOOL_INPUT", "")',
+                      inspect.getsource(HOOKS.guard_main))
 
 
 if __name__ == "__main__":

@@ -70,6 +70,28 @@ RUN ARCH="$(dpkg --print-architecture)" && \
   test "$(jq --version)" = "jq-${JQ_VERSION}" && \
   jq -n --arg label x '{l: $label}' >/dev/null
 
+# SCAFFOLD: shfmt (mvdan/sh) from the upstream static release, sha256-pinned
+# (C1 stage 3, design 5): the command guard (phasekit_core/hooks.py) judges
+# every Bash tool call on `shfmt -ln=bash --to-json`'s syntax tree, and under
+# the loop it REFUSES every command when shfmt is missing — so it ships here
+# like jq. The digests are GitHub's asset digests for v3.15.0. The build fails
+# on a checksum mismatch and asserts the version; scripts/verify-in-container.sh
+# fails (exit 3) on an image whose shfmt is not this pin.
+ARG SHFMT_VERSION=3.15.0
+ARG SHFMT_SHA256_AMD64=f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41
+ARG SHFMT_SHA256_ARM64=80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a
+RUN ARCH="$(dpkg --print-architecture)" && \
+  case "$ARCH" in \
+    amd64) SHFMT_SHA256="$SHFMT_SHA256_AMD64" ;; \
+    arm64) SHFMT_SHA256="$SHFMT_SHA256_ARM64" ;; \
+    *) echo "unsupported architecture for the pinned shfmt: $ARCH" >&2; exit 1 ;; \
+  esac && \
+  curl -fsSL --retry 3 --retry-all-errors -o /usr/local/bin/shfmt "https://github.com/mvdan/sh/releases/download/v${SHFMT_VERSION}/shfmt_v${SHFMT_VERSION}_linux_${ARCH}" && \
+  echo "${SHFMT_SHA256}  /usr/local/bin/shfmt" | sha256sum -c - && \
+  chmod 0755 /usr/local/bin/shfmt && \
+  test "$(shfmt --version)" = "v${SHFMT_VERSION}" && \
+  printf 'git$(true) push\n' | shfmt -ln=bash --to-json >/dev/null
+
 # SCAFFOLD: Install pyyaml for scaffold scripts
 RUN python3 -m pip install --break-system-packages pyyaml
 
