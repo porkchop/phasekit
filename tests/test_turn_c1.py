@@ -19,6 +19,7 @@ Run from the repo root: `python3 -m unittest tests.test_turn_c1`
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -244,9 +245,10 @@ class RunPhaseFlags(unittest.TestCase):
         self.assertEqual(schema["type"], "object")
         for k in ("oneOf", "anyOf", "allOf"):
             self.assertNotIn(k, schema)
+        # C1 stage 3 (design 4.4 b): only what the model writes; the two
+        # loop-written kinds left the schema.
         self.assertEqual(sorted(schema["properties"]["verdict"]["enum"]),
-                         sorted(["phase-approval", "phase-update", "project-complete", "phase-blocked",
-                                 "scope-refusal", "light-escalation"]))
+                         sorted(["phase-approval", "phase-update", "project-complete", "phase-blocked"]))
 
     def test_an_unreadable_schema_refuses_the_turn(self):
         r, argv = self.run_phase(PHASEKIT_VERDICT_SCHEMA=str(self.tmp / "nope.json"))
@@ -282,6 +284,67 @@ class Pacing(unittest.TestCase):
         self.assertEqual(loop.pacing_threshold(180, 100, 1, ""), 180)
         # the ledger never seeds the first pass: a session is dispatched to work
         self.assertEqual(loop.pacing_threshold(180, 0, 0, "900"), 180)
+
+
+PUSH_CREDENTIALS = ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK")
+# Obviously fake placeholders: a test never carries a real credential.
+FAKE_CREDENTIALS = {"GH_TOKEN": "fake-gh-token-placeholder", "GITHUB_TOKEN": "fake-github-token-placeholder",
+                    "SSH_AUTH_SOCK": "/nonexistent/fake-agent.sock"}
+# Which of the names the process has — presence only, never a value.
+NAMES_PROBE = ('for n in GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK; do '
+               '[ -n "$(printenv "$n")" ] && echo "$n"; done > "%s"\n')
+
+
+class PushCredentialScrub(unittest.TestCase):
+    """C1 stage 3 (design 5 the push backstop, 8 "env scrub"): the model's
+    shell has none of the three push credentials while the loop keeps them for
+    its own push (auto_push_if_enabled)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pk-scrub-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_claude_is_started_without_them(self):
+        proj = self.tmp / "proj"
+        (proj / "scripts").mkdir(parents=True)
+        (proj / "artifacts" / "logs").mkdir(parents=True)
+        shutil.copy2(RUN_PHASE, proj / "scripts" / "run-phase.sh")
+        subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        seen = self.tmp / "claude-sees"
+        (bindir / "claude").write_text("#!/usr/bin/env bash\n" + NAMES_PROBE % seen + "exit 0\n")
+        os.chmod(bindir / "claude", 0o755)
+        prompt = self.tmp / "prompt.txt"
+        prompt.write_text("orientation\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PHASEKIT_", "CLAUDE_"))}
+        env.update(FAKE_CREDENTIALS, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", str(proj / "scripts" / "run-phase.sh"), str(prompt)], cwd=str(proj),
+                           capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(seen.exists(), "the fake claude never ran")
+        self.assertEqual(seen.read_text().split(), [], "a push credential reached the model's process")
+
+    def test_the_one_scrub_precedes_every_claude_start_in_run_phase(self):
+        lines = RUN_PHASE.read_text().splitlines()
+        scrub = [i for i, ln in enumerate(lines) if ln.strip() == "unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK"]
+        self.assertEqual(len(scrub), 1, "one place, and only one")
+        starts = [i for i, ln in enumerate(lines)
+                  if re.search(r"(^\s*|\$\(|exec )claude [-\"]", ln) and not ln.lstrip().startswith("#")]
+        self.assertEqual(len(starts), 3, [lines[i] for i in starts])     # the probe, --version, the turn
+        self.assertTrue(starts)
+        self.assertLess(scrub[0], min(starts), [lines[i] for i in starts])
+
+
+class TheLoopKeepsThePushCredentials(LoopHarness):
+    def test_the_loop_hands_them_to_the_turn_boundary_and_keeps_them(self):
+        # The stub run-phase.sh is the loop's child: what it sees is what the
+        # loop holds (its auto_push_if_enabled reads the same environment).
+        self._write("scripts/phasekit-verify.sh", VERIFY_OK, executable=True)
+        seen = os.path.join(self.stub_dir, "loop-holds")
+        r = self._run_loop(NAMES_PROBE % seen, env=dict(FAKE_CREDENTIALS, MAX_ITERATIONS="1"))
+        self.assertEqual(sorted(Path(seen).read_text().split()), sorted(PUSH_CREDENTIALS), r.stdout + r.stderr)
+        self.assertNotIn("fake-gh-token-placeholder", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

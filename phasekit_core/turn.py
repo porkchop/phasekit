@@ -21,10 +21,11 @@ from typing import Optional, Protocol
 from . import jsonio, journal, landing, watchdog
 from .ctx import S, out, err, flush, git, git_out, rev, now_s, now_iso, rm_f, mkdir_p, newer
 
-# The verdict kinds of the schema (phasekit_core/verdict-schema.json) and the
-# file each names. The session writes the first four; the last two are the
-# loop's own (contracts/interface.json writers), so an output naming one is
-# never materialised (it reads as "no output").
+# The verdict kinds and the file each names. The session writes the first
+# four — the schema's enum (phasekit_core/verdict-schema.json; C1 stage 3,
+# design 4.4 (b): the loop-written two left it). The last two are the loop's
+# own (contracts/interface.json writers): an output naming one is never
+# materialised (it reads as "no output").
 VERDICT_FILES = {
     "phase-approval": "phase-approval.json",
     "phase-update": "phase-update.json",

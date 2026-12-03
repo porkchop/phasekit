@@ -418,7 +418,7 @@ case "$verb" in
     shift
     name="${1:-}"
     if [[ ! "$name" =~ ^[a-z][a-z-]*$ ]]; then
-      echo "phasekit hook: usage: phasekit hook <name> (deny-dangerous-commands, require-verdict, wrapup-nudge)" >&2
+      echo "phasekit hook: usage: phasekit hook <name> (deny-dangerous-commands, wrapup-nudge)" >&2
       exit 2
     fi
     root="$(pk_project_root)"

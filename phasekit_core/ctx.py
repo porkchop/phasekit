@@ -81,6 +81,9 @@ S = _State()
 
 # The transient-signal family and its hidden subset (run-until-done.sh 168-180,
 # 188-199). The contract (contracts/interface.json) names the same list.
+# C1 stage 3 (design 1.1): `.stop-hook-blocks` left the family with the Stop
+# hook (the contract keeps its entry, marked retired); iteration cleanup still
+# deletes a leftover counter (loop.cleanup_artifacts).
 TRANSIENT_SIGNALS = (
     "phase-blocked.json",
     "phase-verify-failed.json",
@@ -89,7 +92,6 @@ TRANSIENT_SIGNALS = (
     "scope-refusal.json",
     "light-escalation.json",
     ".scope-check.tmp",
-    ".stop-hook-blocks",
     ".wrapup-nudge-sent",
     ".wrapup-in-progress",
     "session-interrupted.json",

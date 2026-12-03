@@ -404,7 +404,7 @@
       "read_by": ["scripts/container-setup.sh", "scripts/enrich-project.py", "scripts/phasekit-launch.py"],
       "default": "unset — not forwarded",
       "container_forwarded": true,
-      "semantics": "GitHub token for HTTPS push / gh CLI, forwarded by name when set AND AUTO_PUSH=1 (v0.24.1; until v0.24.0 whenever set). GITHUB_TOKEN is honoured independently under its own name. PHASEKIT_FORWARD_ENV refuses it."
+      "semantics": "GitHub token for HTTPS push / gh CLI, forwarded by name when set AND AUTO_PUSH=1 (v0.24.1; until v0.24.0 whenever set). GITHUB_TOKEN is honoured independently under its own name. PHASEKIT_FORWARD_ENV refuses it. C1 stage 3 (design 5, the push backstop): held by the LOOP for its own push (AUTO_PUSH) and scrubbed from the environment scripts/run-phase.sh gives `claude` — the session's shell never has it."
     },
     {
       "name": "GITHUB_TOKEN",
@@ -412,7 +412,7 @@
       "read_by": ["scripts/container-setup.sh", "scripts/enrich-project.py", "scripts/phasekit-launch.py"],
       "default": "unset — not forwarded",
       "container_forwarded": true,
-      "semantics": "Alternate name for GH_TOKEN; both are forwarded independently when set, and only with AUTO_PUSH=1 (v0.24.1)."
+      "semantics": "Alternate name for GH_TOKEN; both are forwarded independently when set, and only with AUTO_PUSH=1 (v0.24.1). C1 stage 3: scrubbed from `claude`'s environment by scripts/run-phase.sh, as GH_TOKEN."
     },
     {
       "name": "SSH_AUTH_SOCK",
@@ -420,15 +420,23 @@
       "read_by": ["scripts/container-setup.sh", "scripts/enrich-project.py", "scripts/phasekit-launch.py"],
       "default": "unset or not a socket — no agent forwarding",
       "container_forwarded": true,
-      "semantics": "Host ssh-agent socket, bind-mounted into the container and rewritten to /ssh-agent for the child — only with AUTO_PUSH=1 (v0.24.1; until v0.24.0 whenever it was a socket)."
+      "semantics": "Host ssh-agent socket, bind-mounted into the container and rewritten to /ssh-agent for the child — only with AUTO_PUSH=1 (v0.24.1; until v0.24.0 whenever it was a socket). C1 stage 3: the loop keeps it for its own push; scripts/run-phase.sh scrubs it from `claude`'s environment, so the session's shell has no agent to push with."
     },
     {
       "name": "CLAUDE_TOOL_INPUT",
       "kind": "consumed",
-      "read_by": [".claude/hooks/deny-dangerous-commands.sh"],
+      "read_by": [".claude/hooks/deny-dangerous-commands.sh", "phasekit_core/hooks.py"],
       "default": "empty — the hook reads its payload from stdin; with neither, it allows",
       "container_forwarded": false,
       "semantics": "A FALLBACK since v0.18.2: the Claude Code harness gives a PreToolUse hook its payload as JSON on stdin ({tool_input: {command}, cwd, …} — probed in scaffold-runner, claude 2.1.285) and never sets this variable, so until v0.18.1 the hook matched nothing. The hook reads stdin first and this variable only when stdin is empty (an older harness, a hand test)."
+    },
+    {
+      "name": "PHASEKIT_SHFMT",
+      "kind": "consumed",
+      "read_by": ["phasekit_core/hooks.py"],
+      "default": "unset — `shfmt` on PATH (the runner image installs mvdan/sh v3.15.0 at /usr/local/bin/shfmt)",
+      "container_forwarded": false,
+      "semantics": "C1 stage 3 (design 5). Path of the shfmt binary the command guard parses with (`shfmt -ln=bash --to-json`); a development/test override, never forwarded. Set but not an executable file = no parser (never a silent fallback to PATH). With no parser, under the loop every Bash call is refused naming the cause; in an interactive session the destructive-command regex stands in."
     },
     {
       "name": "PHASEKIT_STOP_BLOCK_LIMIT",
@@ -436,7 +444,8 @@
       "read_by": [".claude/hooks/require-verdict.sh"],
       "default": "2",
       "container_forwarded": false,
-      "semantics": "Max Stop-hook blocks per iteration before the require-verdict hook steps aside and lets the loop's own no-verdict handling take over. Non-numeric values fall back to the default."
+      "semantics": "Max Stop-hook blocks per iteration before the require-verdict hook steps aside and lets the loop's own no-verdict handling take over. Non-numeric values fall back to the default.",
+      "retired": "v1.0.0 (C1, design 1.1): the Stop hook is retired — the verdict is the turn's structured output (PHASEKIT_VERDICT_SCHEMA); silence is refused by the schema and the one re-ask, not by a hook. Nothing reads this variable any more."
     },
     {
       "name": "PHASEKIT_VERDICT_ARTIFACTS",
@@ -445,7 +454,7 @@
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
-      "semantics": "Space-separated verdict-artifact vocabulary, exported by the loop from its VERDICT_ARTIFACTS array (the single source of truth) so the Stop hook and the dispatcher cannot disagree about what an ending is. Not honoured from the outer environment: the loop assigns it unconditionally."
+      "semantics": "Space-separated verdict-artifact vocabulary, exported by the loop from its VERDICT_ARTIFACTS array (the single source of truth) so the Stop hook and the dispatcher cannot disagree about what an ending is. Not honoured from the outer environment: the loop assigns it unconditionally. C1 stage 3: the Stop hook that read it is retired (design 1.1); the loop still exports it as the set's name (design 4.2)."
     },
     {
       "name": "PHASEKIT_VERDICT_SCHEMA",
@@ -454,7 +463,7 @@
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — run-phase.sh asks for no structured verdict",
       "container_forwarded": false,
-      "semantics": "C1 (design 4.2). Path of the engine's verdict schema (phasekit_core/verdict-schema.json), set by the loop for every turn; run-phase.sh passes its JSON to the CLI as --json-schema, so the turn's final message is the verdict as structured output as well as the artifact. One object with a `verdict` enum (the six verdict artifacts) and the `artifact` JSON: the API refuses oneOf/anyOf/allOf at a tool schema's top level, so each shape's required key (phase-approval: phase; project-complete: summary; phase-blocked: reason) is checked by the loop. An unreadable schema REFUSES the turn (exit 1); a CLI that does not know --json-schema or --append-system-prompt-file fails the turn loudly (exit 1, one line naming the flag). Ignored by the verify memo's environment comparison."
+      "semantics": "C1 (design 4.2). Path of the engine's verdict schema (phasekit_core/verdict-schema.json), set by the loop for every turn; run-phase.sh passes its JSON to the CLI as --json-schema, so the turn's final message is the verdict as structured output as well as the artifact. One object with a `verdict` enum (the four verdicts a session writes: phase-approval, phase-update, project-complete, phase-blocked — C1 stage 3, design 4.4 b; the loop-written scope-refusal and light-escalation are not in it) and the `artifact` JSON: the API refuses oneOf/anyOf/allOf at a tool schema's top level, so each shape's required key (phase-approval: phase; project-complete: summary; phase-blocked: reason) is checked by the loop. An unreadable schema REFUSES the turn (exit 1); a CLI that does not know --json-schema or --append-system-prompt-file fails the turn loudly (exit 1, one line naming the flag). Ignored by the verify memo's environment comparison."
     },
     {
       "name": "PHASEKIT_VERDICT_OUT",
@@ -486,7 +495,7 @@
     {
       "name": "PHASEKIT_ARTIFACTS_DIR",
       "kind": "both",
-      "read_by": [".claude/hooks/require-verdict.sh"],
+      "read_by": [".claude/hooks/require-verdict.sh", "phasekit_core/hooks.py"],
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
@@ -495,7 +504,7 @@
     {
       "name": "PHASEKIT_ITER_MARKER",
       "kind": "both",
-      "read_by": [".claude/hooks/require-verdict.sh", "scripts/phasekit-pin.py"],
+      "read_by": [".claude/hooks/require-verdict.sh", "scripts/phasekit-pin.py", "phasekit_core/hooks.py"],
       "set_by": ["scripts/run-until-done.sh"],
       "default": "unset — the hook is inert",
       "container_forwarded": false,
@@ -1082,7 +1091,8 @@
       "hidden": true,
       "internal": true,
       "when": "The Stop hook's bounded-block bookkeeping. Do not rely on it.",
-      "keys": []
+      "keys": [],
+      "retired": "v1.0.0 (C1, design 1.1): the Stop hook is retired, so nothing writes the counter; it left the loop's TRANSIENT_SIGNALS, and iteration cleanup still deletes a leftover from a pre-C1 session."
     },
     {
       "name": "iteration-mode.json",
@@ -1952,12 +1962,13 @@
         "0": "allow the stop: hook inert (loop env absent), a fresh verdict artifact exists, the block budget is spent, or the counter is unwritable (cannot bound, so must not block)",
         "2": "block the stop (Stop-hook contract): no verdict artifact newer than the iteration marker; bounded to PHASEKIT_STOP_BLOCK_LIMIT blocks per iteration"
       },
-      "passthrough": null
+      "passthrough": null,
+      "retired": "v1.0.0 (C1, design 1.1): the Stop hook is retired and unwired (plugin/hooks/hooks.json, templates/settings.template.json); the file stays a no-op that exits 0, so a project whose settings still wire it is never blocked. The verdict is the turn's structured output (design 4.2)."
     },
     ".claude/hooks/deny-dangerous-commands.sh": {
       "codes": {
-        "0": "nothing refused — including an empty payload; a parse the hook cannot complete falls back to a narrow regex over the command text (which may refuse), and any other internal failure allows (a hook never wedges a session)",
-        "2": "deny the tool call (PreToolUse hook contract): a DESTRUCTIVE command in any session (v0.18.3: git reset --hard; git clean -f with -d; a force or ref-deleting push — --force, -f, --force-with-lease, --delete/-d, --mirror, --prune, a +ref or :ref refspec; git tag -d/-f and git update-ref on refs/tags/; sudo; shred; a recursive rm of the repository's root, a directory above it, or its .git — an ordinary git push or git tag is NOT destructive and an interactive session may run it), or, under the loop, any git push, or a git command that writes this repository's history, refs or index (v0.18.2, the loop-owns-commits convention); ONE line on stderr"
+        "0": "nothing refused — including an empty payload; in an INTERACTIVE session a parse the hook cannot complete (C1 stage 3: no shfmt, or shfmt cannot parse it) falls back to a narrow regex over the command text (which may refuse), and any other internal failure allows (a hook never wedges a human)",
+        "2": "deny the tool call (PreToolUse hook contract): a DESTRUCTIVE command in any session (v0.18.3: git reset --hard; git clean -f with -d; a force or ref-deleting push — --force, -f, --force-with-lease, --delete/-d, --mirror, --prune, a +ref or :ref refspec; git tag -d/-f and git update-ref on refs/tags/; sudo; shred; a recursive rm of the repository's root, a directory above it, or its .git — an ordinary git push or git tag is NOT destructive and an interactive session may run it), or, under the loop, any git push, or a git command that writes this repository's history, refs or index (v0.18.2, the loop-owns-commits convention); C1 stage 3 (design 5), under the loop: a command the guard cannot judge — no shfmt, a command shfmt cannot parse, a nesting deeper than it follows, a command word or a git subcommand/-c/argument of a writing subcommand that is not a plain literal ($(which git) push, git$(true) push, git $(echo commit)), xargs feeding git its subcommand — is refused, naming the cause; ONE line on stderr"
       },
       "passthrough": null
     },

@@ -178,6 +178,12 @@ PIDFILE="$LOG_DIR/claude.pid"
 # The model's own tool calls (a project test that runs a phasekit fixture)
 # must never inherit the engine's pointer at this tree.
 export -n PHASEKIT_PROJECT_DIR 2>/dev/null || true
+# C1 stage 3 (design 5, the push backstop): the push credentials stay with the
+# LOOP (scripts/run-until-done.sh's auto_push_if_enabled pushes after its own
+# commit) and never reach `claude` — every turn, the verdict re-ask and the
+# guard probe start it from here, so this is the one place they leave. The
+# model's shell cannot push whatever the command guard reads.
+unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
 GUARD_REFUSED_RC=7
 
 # Rewrite `docs/<NAME>.md` to the engine's copy for every engine doc this
@@ -226,7 +232,7 @@ ENGINE_EOF
 guard_probe() {
   local probe token got=""
   if [[ ! -f "$PLUGIN_DIR/hooks/hooks.json" || ! -f "$PLUGIN_DIR/.claude-plugin/plugin.json" ]]; then
-    echo "phasekit: REFUSING the turn — the engine's plugin is missing at $PLUGIN_DIR (hooks.json / plugin.json), so this session would run without its command guard and stop hook" >&2
+    echo "phasekit: REFUSING the turn — the engine's plugin is missing at $PLUGIN_DIR (hooks.json / plugin.json), so this session would run without its command guard" >&2
     return 1
   fi
   probe="$LOG_DIR/.guard-probe.$$"
@@ -242,15 +248,17 @@ guard_probe() {
   if [[ "$got" == "$token ok" ]]; then
     return 0
   fi
-  echo "phasekit: REFUSING the turn — the guard self-check failed (${got:-the guard-probe hook of the plugin never ran, so the plugin did not load}). A pinned run never starts a model turn without its command guard and stop hook (plugin: $PLUGIN_DIR)." >&2
+  echo "phasekit: REFUSING the turn — the guard self-check failed (${got:-the guard-probe hook of the plugin never ran, so the plugin did not load}). A pinned run never starts a model turn without its command guard (plugin: $PLUGIN_DIR)." >&2
   return 1
 }
 
 # v0.29.0 (audit A3): the probe proves a PLUGIN + CLI pair; the pair does not
 # change between the turns of a run, so one green probe per pair is enough.
 # Its key — the plugin dir, the stat of hooks.json, of the dispatcher
-# run-hook.sh, of plugin.json and of every hook script it wires, and of the
-# `claude` binary — is kept in artifacts/logs; a turn
+# run-hook.sh, of plugin.json and of the hooks module it runs (C1 stage 3:
+# phasekit_core/hooks.py through the plugin's link; the per-hook scripts are
+# a vendored project's wiring now), and of the `claude` binary — is kept in
+# artifacts/logs; a turn
 # whose key matches skips the throwaway CLI start (seconds per turn, ~1/3 of
 # the loop's own overhead on a short turn). Any change to the pair, a failed
 # probe, or PHASEKIT_GUARD_PROBE_EVERY_TURN=1 probes again. The marker is
@@ -262,7 +270,7 @@ guard_probe_key() {
   printf '%s|%s|%s' "$PLUGIN_DIR" \
     "$(stat -L -c '%Y:%s' "$PLUGIN_DIR/hooks/hooks.json" "$PLUGIN_DIR/hooks/run-hook.sh" \
         "$PLUGIN_DIR/.claude-plugin/plugin.json" "$bin" 2>/dev/null | tr '\n' ',')" \
-    "$(for h in deny-dangerous-commands require-verdict wrapup-nudge; do stat -L -c '%Y:%s' "$PLUGIN_DIR/hooks/scripts/$h.sh" 2>/dev/null || echo missing; done | tr '\n' ',')"
+    "$(stat -L -c '%Y:%s' "$PLUGIN_DIR/phasekit_core/hooks.py" 2>/dev/null || echo missing)"
 }
 guard_probe_once() {
   local key have=""

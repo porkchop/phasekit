@@ -4,7 +4,7 @@
   "properties": {
     "verdict": {
       "type": "string",
-      "enum": ["phase-approval", "phase-update", "project-complete", "phase-blocked", "scope-refusal", "light-escalation"]
+      "enum": ["phase-approval", "phase-update", "project-complete", "phase-blocked"]
     },
     "artifact": {
       "type": "object",

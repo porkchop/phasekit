@@ -516,30 +516,50 @@ class GuardFailsClosed(EngineFixture):
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
 
     def test_a_guard_that_does_not_refuse(self):
+        # C1 stage 3: the guard is phasekit_core/hooks.py behind the plugin's
+        # dispatcher — a guard that allows everything is that module's.
         proj = self.new_project()
-        eng = self._engine_copy(lambda d: (d / ".claude" / "hooks" / "deny-dangerous-commands.sh")
-                                .write_text("#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n"))
-        r = self._run(proj, eng)
+
+        def allow_all(d):
+            m = d / "phasekit_core" / "hooks.py"
+            m.write_text(m.read_text().replace("def guard_main(raw):\n", "def guard_main(raw):\n    return ALLOW\n", 1))
+        r = self._run(proj, self._engine_copy(allow_all))
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
         self.assertIn("did not refuse", r.stdout + r.stderr)
 
-    def test_a_missing_stop_hook(self):
+    def test_a_missing_hooks_package(self):
+        # C1 stage 3 (was test_a_missing_stop_hook — the Stop hook is retired):
+        # the plugin's link to the engine's package leads nowhere.
         proj = self.new_project()
-        eng = self._engine_copy(lambda d: (d / ".claude" / "hooks" / "require-verdict.sh").unlink())
+        eng = self._engine_copy(lambda d: (d / "plugin" / "phasekit_core").unlink())
         r = self._run(proj, eng)
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
 
-    def test_hooks_json_without_the_stop_hook(self):
+    def test_hooks_json_without_the_nudge_after_a_tool(self):
+        # C1 stage 3 (was test_hooks_json_without_the_stop_hook): the probe
+        # proves every wiring the plugin still has.
         proj = self.new_project()
 
-        def drop_stop(d):
+        def drop_post(d):
             hj = d / "plugin" / "hooks" / "hooks.json"
             data = json.loads(hj.read_text())
-            del data["hooks"]["Stop"]
+            del data["hooks"]["PostToolUse"]
             hj.write_text(json.dumps(data))
-        r = self._run(proj, self._engine_copy(drop_stop))
+        r = self._run(proj, self._engine_copy(drop_post))
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
-        self.assertIn("does not wire require-verdict on Stop", r.stdout + r.stderr)
+        self.assertIn("does not wire wrapup-nudge on PostToolUse", r.stdout + r.stderr)
+
+    def test_a_retired_stop_wiring_left_in_hooks_json_is_harmless(self):
+        proj = self.new_project()
+
+        def add_stop(d):
+            hj = d / "plugin" / "hooks" / "hooks.json"
+            data = json.loads(hj.read_text())
+            data["hooks"]["Stop"] = [{"hooks": [{"type": "command",
+                                                 "command": 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh" require-verdict'}]}]
+            hj.write_text(json.dumps(data))
+        r = self._run(proj, self._engine_copy(add_stop))
+        self.assertNotIn("REFUSING", r.stdout + r.stderr)
 
     def test_a_planted_project_wiring_cannot_switch_the_guard_off(self):
         """Review M1: a session writes .claude/hooks/<guard>.sh plus a settings
@@ -1048,6 +1068,8 @@ class StaticPins(unittest.TestCase):
     def test_the_plugin_carries_the_engines_own_agents_and_hooks(self):
         self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "agents"), "../.claude/agents")
         self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "hooks" / "scripts"), "../../.claude/hooks")
+        # C1 stage 3: the hooks are the engine's package, reached through the plugin
+        self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "phasekit_core"), "../phasekit_core")
         self.assertEqual(sorted(p.name for p in (REPO_ROOT / "plugin" / "agents").iterdir()),
                          sorted(p.name for p in (REPO_ROOT / ".claude" / "agents").iterdir()))
 

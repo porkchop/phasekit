@@ -70,6 +70,8 @@ def cleanup_artifacts():
             pass
     else:
         rm_f(S.art("logs/.carried-completion"))
+    # `.stop-hook-blocks`: the retired Stop hook's counter (C1 stage 3) — a
+    # leftover from a pre-C1 session is still removed, never committed.
     rm_f(S.art(".stop-hook-blocks"), S.art(".wrapup-nudge-sent"))
     import glob
     for p in glob.glob(S.art("logs/.wrapup-nudge-*")) + glob.glob(S.art("logs/.clock-last.*")):
