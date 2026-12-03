@@ -671,6 +671,11 @@ files:
     # the C1 stage 3 part B record (refusals, advisories, runner.py, the
     # vendored refusal, the probe requires shfmt, the whole suite). Engine-side only.
 
+  docs/c1/STAGE4.md:
+    ownership: scaffold-internal
+    # the C1 stage 4 record (the review fixes T1-T8, G1-G5, L1-L6, the two
+    # declines, require-verdict.sh dropped, the package out of vendored installs). Engine-side only.
+
   # --- the engine outside the repository (v0.19.0): engine-only, never
   # installed into a project (a pinned project runs them from the engine
   # store; a vendored one keeps its vendored scripts) ---
