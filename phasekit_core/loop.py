@@ -332,6 +332,7 @@ def main(engine_dir, root_dir, argv):
 
 def _body(first):
     if first in ("visual-changes", "verify", "scope"):
+        # C1-DEVIATION 3: the model-facing re-entries are stage 3.
         not_ported("`run-until-done.sh %s`" % first, "the model-facing subcommands are stage 3")
         return 2
     iteration = 1
@@ -358,6 +359,7 @@ def _body(first):
         out("run-until-done: PHASEKIT_ITERATION_MODE='%s' is not standard, light or maintenance — running standard mode." % S.ITERATION_MODE)
         S.ITERATION_MODE = "standard"
     if S.ITERATION_MODE in ("light", "maintenance"):
+        # C1-DEVIATION 3: refused until stage 2 ports the modes (never run as standard).
         not_ported("%s mode" % S.ITERATION_MODE, "stage 2: compose_light_prompt / compose_maintenance_prompt, the light review and escalation")
         return 1
     S.MAX_ITERATIONS = int(os.environ.get("MAX_ITERATIONS", "") or "50")

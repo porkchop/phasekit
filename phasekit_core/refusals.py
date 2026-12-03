@@ -75,7 +75,7 @@ def deferral_shape_refusals():
     if not files:
         return ""
     try:
-        base = commit._ledger_base()
+        base = commit._ledger_base(quiet=True)
     except Exception:  # noqa: BLE001 — the bash's `2>/dev/null || true`
         base = {"open": [], "closed": []}
     opened = jsonio.alt(base.get("open"), []) or []

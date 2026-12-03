@@ -200,6 +200,8 @@ def this_iterations_approval_phase():
 
 def _plan(*args):
     """_phase_plan_py: `python3 -m phasekit_core.plan <args>` in the project."""
+    # C1-DEVIATION 1: -I keeps the project directory off sys.path (the bash
+    # `python3 -` in ROOT_DIR had it there); the plan reader's output is unchanged.
     flush()
     boot = ("import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
             "runpy.run_module('phasekit_core.plan', run_name='__main__')")
@@ -701,8 +703,9 @@ def _last_committed_completion_record():
     return r.stdout if r.returncode == 0 else ""
 
 
-def _ledger_base():
-    """_ledger_base_to (5142-5167): {schema, open, closed}."""
+def _ledger_base(quiet=False):
+    """_ledger_base_to (5142-5167): {schema, open, closed}. quiet: the
+    caller's `2>/dev/null` (deferral_shape_refusals)."""
     r = git("show", "HEAD:artifacts/deferrals.json")
     v = jsonio.loads(r.stdout) if r.returncode == 0 else None
     if isinstance(v, dict) and isinstance(v.get("open"), list):
@@ -722,7 +725,8 @@ def _ledger_base():
                     if len(jsonio.tostring(jsonio.alt(x.get("key"), ""))) > 0:
                         opened.append(x)
             res = {"schema": 1, "closed": [], "open": opened}
-            err("run-until-done: deferral ledger artifacts/deferrals.json started from the last committed completion record (%d open) — v0.18.0" % len(opened))
+            if not quiet:
+                err("run-until-done: deferral ledger artifacts/deferrals.json started from the last committed completion record (%d open) — v0.18.0" % len(opened))
             return res
         except (TypeError, AttributeError):
             pass
@@ -1214,6 +1218,8 @@ def _commit_from_artifact(file, fallback_msg, body_note=""):
         landing.unstage_verdicts_after_refusal()
         return pvrc
     pre = rev("HEAD")
+    # C1-DEVIATION 2: git's own output is captured and re-emitted after the
+    # commit (same bytes and streams; the bash streamed it).
     r = git("commit", "-m", msg, "-m", phasekit_trailers(trailer_kind, file))
     if r.returncode != 0:
         if r.stderr:

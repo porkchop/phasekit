@@ -243,6 +243,7 @@ def arm_deadline_watchdog(deadline):
     parent = os.getpid()
     sys.stdout.flush()
     sys.stderr.flush()
+    # C1-DEVIATION 6: a forked Python child stands in for the forked bash subshell.
     pid = os.fork()
     if pid == 0:
         try:

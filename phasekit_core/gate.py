@@ -173,6 +173,9 @@ def _clear_verify_failed():
 
 
 # --- the footprint ---------------------------------------------------------------
+SNAPSHOT_RC = [0]   # git's status for the last snapshot (the bash function returned it, pipefail)
+
+
 def gate_status_snapshot(optional_locks=True):
     """gate_status_snapshot (650-672): [(xy, path)], a rename's source as its
     own record; None when git cannot report."""
@@ -180,6 +183,7 @@ def gate_status_snapshot(optional_locks=True):
     if not optional_locks:
         env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     r = git("-C", S.ROOT_DIR, "status", "--porcelain", "-z", "--untracked-files=all", env=env)
+    SNAPSHOT_RC[0] = r.returncode
     if r.returncode != 0:
         return None
     toks = r.stdout.split("\0")

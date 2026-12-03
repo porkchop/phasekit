@@ -229,7 +229,7 @@ def wrapup_commit():
     if drv:
         shape = refusals.deferral_shape_refusals()
         if shape:
-            refusals.record_deferral_shape_refusal(shape)  # C1 stage 1: the `once` dedupe is not ported
+            refusals.record_deferral_shape_refusal(shape)  # C1-DEVIATION 4: the `once` dedupe is not ported
             err("Wrap-up: the verdicts stay out (deferral entries without an `item`); committing the rest as a checkpoint.")
             _keep_out_verdicts()
             drv = ""
@@ -271,7 +271,7 @@ def wrapup_commit():
             upd = S.art("phase-update.json")
         bound = refusals.phase_bound_refusals(upd)
         if bound:
-            refusals.record_phase_bound_refusal(bound)  # C1 stage 1: the `once` dedupe is not ported
+            refusals.record_phase_bound_refusal(bound)  # C1-DEVIATION 4: the `once` dedupe is not ported
             h0 = git_out("rev-parse", "HEAD")
             rc, lines = commit.post_verify_commit_gates("wrapup")
             for ln in lines:

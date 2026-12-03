@@ -11,7 +11,11 @@ import json
 
 
 def dumps(obj):
-    """`jq .` output (without the trailing newline)."""
+    """`jq .` output (without the trailing newline).
+
+    C1-DEVIATION 5: invalid UTF-8 is kept as raw bytes (jq wrote U+FFFD);
+    integers past 2^53 and float spellings follow Python's json.
+    """
     s = json.dumps(obj, indent=2, ensure_ascii=False)
     return s.replace("\x7f", "\\u007f")
 

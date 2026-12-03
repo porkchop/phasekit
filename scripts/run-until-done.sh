@@ -8,7 +8,8 @@ set -euo pipefail
 #                ENGINE_DIR (a vendored project carries its engine).
 # The environment is passed through unchanged; `-I -B` keeps the project's
 # own modules off the import path and writes no bytecode into either tree.
-# PHASEKIT_TRACE=1 traces this shim (docs/EXECUTION_MODES.md).
+# PHASEKIT_TRACE=1 traces this shim (docs/EXECUTION_MODES.md) — C1-DEVIATION 7:
+# there is no bash loop body left to trace.
 [[ "${PHASEKIT_TRACE:-}" == "1" ]] && set -x
 ENGINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${PHASEKIT_PROJECT_DIR:-}" ]]; then
