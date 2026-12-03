@@ -202,6 +202,6 @@ Skip reasons are in the decorators, by name, each starting `C1 stage 3:`; nothin
 
 ## Size
 
-`wc -l phasekit_core/*.py`: 7,371 (stage 1: 6,081; +1,290). Code-only (blank, comment and docstring
+`wc -l phasekit_core/*.py`: 7,360 (stage 1: 6,081; +1,279). Code-only (blank, comment and docstring
 lines excluded): 5,963 at the stage-2 test run (stage 1, same count: 4,939; +1,024); ~110 of the
 added lines are `prompt.py`'s byte-for-byte prompt texts.
