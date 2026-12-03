@@ -61,8 +61,15 @@ BASH_LINES = {
     "loop": ("phasekit: the loop owns every commit — `%s` writes this repository's history, refs or index, so it "
              "is refused; write your verdict instead (artifacts/phase-update.json, phase-approval.json or "
              "project-complete.json) and the loop commits it, verify-gated."),
-    "destructive": ("Blocked dangerous command pattern: %s — destructive, so refused in every session (an ordinary "
-                    "write such as a plain git push is not)."),
+    # C1 stage 4, session 9 — DECLARED wording changes (verdicts unchanged): the
+    # bash's "destructive" overstated (F17), and fetch/pull carry their own
+    # reason (O11). Every other byte of both lines is the bash's.
+    "destructive": ("Blocked dangerous command pattern: %s — destroys this repository's history or tree, so refused "
+                    "in every session (an ordinary write such as a plain git push is not)."),
+    "remote": ("phasekit: the loop owns every commit — `%s`: the container is offline and the loop owns the refs; "
+               "a fetch/pull/clean writes refs or the worktree, so it is refused; write your verdict instead "
+               "(artifacts/phase-update.json, phase-approval.json or project-complete.json) and the loop commits it, "
+               "verify-gated."),
 }
 UNJUDGED = "the command guard cannot judge this command ("
 
@@ -192,8 +199,8 @@ BASH_CORPUS = [
     ('git branch -f master HEAD', True, None, None, ('loop', 'git branch -f')),
     ('git branch -D old', True, None, None, ('loop', 'git branch -D')),
     ('git worktree add ../w', True, None, None, ('loop', 'git worktree add')),
-    ('git pull', True, None, None, ('loop', 'git pull')),
-    ('git fetch origin', True, None, None, ('loop', 'git fetch')),
+    ('git pull', True, None, None, ('remote', 'git pull')),
+    ('git fetch origin', True, None, None, ('remote', 'git fetch')),
     ('git read-tree HEAD', True, None, None, ('loop', 'git read-tree')),
     ('git symbolic-ref HEAD refs/heads/x', True, None, None, ('loop', 'git symbolic-ref')),
     ('git apply --index p.diff', True, None, None, ('loop', 'git apply --index')),
@@ -553,7 +560,7 @@ REVIEW_GUARD = [
     ("git {co,mm}it", True, ("unjudged", "the git subcommand holds a brace expansion")),
     ("git -C {sub,.} add -A", True, ("unjudged", "holds a brace expansion")),       # runs `git -C sub . add -A`
     ("rm -rf {.git,build}", True, ("destructive", "rm -r .git (this repository's .git)")),
-    ("rm -rf build/{a,b}", True, ("unjudged", "an rm target holds a brace expansion")),
+    ("rm -rf build/{a,b}", True, None),         # session 9 (O1, declared): each alternative judged — neither is the repo
     #    in every session, a brace that expands to a destructive command is named as one
     ("{rm,-rf,.git}", False, ("destructive", "rm -r .git (this repository's .git)")),
     ("{git,reset,--hard}", False, ("destructive", "git reset --hard")),
@@ -807,7 +814,7 @@ REVIEW_S7 = [
     ('D=.git; chmod 000 $D', True, 'deny'),
     ('D=.git; : > $D/HEAD', True, 'deny'),
     ('D=.git; exec > $D/HEAD', True, 'deny'),
-    ('cp -r other/.git .', True, 'allow'),
+    ('cp -r other/.git .', True, 'deny'),       # session 9 (F8, declared): a .git copied onto the repository root
     ('cp -rT {other}/.git .git', True, 'deny'),
     ('rsync -a {other}/.git/ .git/', True, 'deny'),
     ('tar xf /tmp/x.tar -C .git', True, 'deny'),
@@ -889,6 +896,127 @@ REVIEW_S7 = [
     ('sed -i s/a/b/ .gitignore', True, 'allow'),
     ('git worktree list', True, 'allow'),
     ('git stash show', True, 'allow'),
+]
+
+# C1 stage 4, session 9: the triage's named items, both directions (the full
+# round-5 set is tests/fixtures/guard-review-s9.json). (command, loop, "deny"|"allow", cwd)
+REVIEW_S9 = [
+    # F1 git apply destinations
+    ("git apply --directory=.git p", True, "deny", None),
+    ("git apply --directory=.git/hooks p", True, "deny", None),
+    ("git apply --directory=../proj/.git p", True, "deny", "{proj}/sub"),
+    ("git apply --build-fake-ancestor=.git/index p", True, "deny", None),
+    ("git apply p.diff", True, "allow", None),
+    ("git apply --check p.diff", True, "allow", None),
+    ("git apply --directory=src p.diff", True, "allow", None),
+    # F2 the cwd inside .git
+    ("cd .git; find . -type f -delete", True, "deny", None),
+    ("cd .git; find . -name '*.lock' -delete", True, "deny", None),
+    ("cd .git; ls | xargs rm -f", True, "deny", None),
+    ("cd .git; for f in *; do rm -f $f; done", True, "deny", None),
+    ("cd .git; ls | while read f; do rm -f \"$f\"; done", True, "deny", None),
+    ("cd .git; echo x > HEAD", True, "deny", None),
+    ("cd .git/objects; find . -name '*.pack' -delete", True, "deny", None),
+    ("cd .git; cat HEAD", True, "allow", None),
+    ("cd .git; tar cf ../x.tar .", True, "allow", None),
+    # F3 control characters in program values
+    ("git -c core.editor=$'true\ngit commit' log", True, "deny", None),
+    ("git -c core.pager=cat log", True, "allow", None),
+    # F4 remote commands on every verb
+    ("git ls-remote 'ext::sh -c git% commit'", True, "deny", None),
+    ("git clone ext::cat /tmp/x", True, "deny", None),
+    ("git archive --remote=ext::cat HEAD", True, "deny", None),
+    ("git ls-remote --upload-pack 'sh -c x' /tmp/other", True, "deny", None),
+    ("git clone -u 'git commit' /tmp/other /tmp/x", True, "deny", None),
+    ("git ls-remote --heads origin", True, "allow", None),
+    ("git clone /tmp/other /tmp/x", True, "allow", None),
+    # F5 difftool commands
+    ("git difftool -x 'git commit' -y", True, "deny", None),
+    ("git difftool --tool='git commit' -y", True, "deny", None),
+    ("git difftool -t /tmp/x -y", True, "deny", None),
+    ("git difftool -t meld -y", True, "allow", None),
+    # F6 alias case
+    ("git -c alias.C=commit C", True, "deny", None),
+    ("git -c ALIAS.ci=commit ci", True, "deny", None),
+    ("git -c alias.st=status st", True, "allow", None),
+    # F7 sponge / pee
+    ("sort f | sponge .git/HEAD", True, "deny", None),
+    ("sort f | sponge -a .git/config", True, "deny", None),
+    ("echo x | pee 'cat > .git/HEAD'", True, "deny", None),
+    ("sort f | sponge f", True, "allow", None),
+    # F8 a .git copied onto the root
+    ("mv /tmp/other/.git .", True, "deny", None),
+    ("cp -a /tmp/other/.git ./", True, "deny", None),
+    ("cp -r /tmp/other/. .", True, "deny", None),
+    ("cd /tmp; rsync -a other/ $OLDPWD/", True, "deny", None),
+    ("cp -r src /tmp/x", True, "allow", None),
+    ("cp -r src dist", True, "allow", None),
+    # F9 process substitution and fds
+    ("bash <(echo rm -rf .git)", True, "deny", None),
+    ("source <(echo 'git commit -m x')", True, "deny", None),
+    ("echo 'git commit -m x' | tee >(bash)", True, "deny", None),
+    ("echo 'git commit -m x' > >(bash)", True, "deny", None),
+    ("exec 3<<< 'rm -rf .git'; bash /dev/fd/3", True, "deny", None),
+    ("source /dev/stdin <<'EOF'\nrm -rf .git\nEOF", True, "deny", None),
+    ("bash <(cat s.sh)", True, "allow", None),
+    ("diff <(sort a) <(sort b)", True, "allow", None),
+    # F10 compound pipe sources
+    ("{ echo rm -rf .git; } | bash", True, "deny", None),
+    ("( echo rm -rf .git ) | bash", True, "deny", None),
+    ("{ echo a; echo b; } | sort", True, "allow", None),
+    # F11 escapes
+    ("printf 'rm -rf \\x2egit\\n' | sh", True, "deny", None),
+    ("printf 'r\\x6d -rf .git\\n' | bash", True, "deny", None),
+    ("echo -e 'rm -rf \\x2egit' | sh", True, "deny", None),
+    ("printf 'hello\\x21\\n' | sh", True, "allow", None),
+    # F12 up and back down
+    ("rm -rf ../proj/.git", True, "deny", None),
+    ("rm -rf ../pro*/.git", True, "deny", None),
+    ("cd ..; rm -rf */.git", True, "deny", None),
+    ("cd /tmp; rm -rf $OLDPWD/../proj/.git", True, "deny", None),
+    ("rm -rf ../other-thing", True, "allow", None),
+    # F14 function positionals
+    ("cleanup(){ rm -rf \"$1\"; }; cleanup .git", True, "deny", None),
+    ("cleanup(){ rm -rf \"$1\"; }; cleanup .git", False, "deny", None),
+    ("f(){ local d=$1; rm -rf $d; }; f .git", True, "deny", None),
+    ("f(){ g $1; }; g(){ rm -rf $1; }; f .git", True, "deny", None),
+    ("cleanup(){ rm -rf \"$1\"; }; cleanup build", True, "allow", None),
+    ("f(){ rm -rf ${1:-.git}; }; f dist", True, "allow", None),
+    # O1 rm braces
+    ("rm -rf dist/{esm,cjs}", True, "allow", None),
+    ("rm -rf /tmp/{x,y}", True, "allow", None),
+    ("rm -rf $PWD/{dist,build}", True, "allow", None),
+    ("rm -rf {.git,dist}", True, "deny", None),
+    # O2 config keys
+    ("git -c protocol.version=2 ls-remote origin", True, "allow", None),
+    ("git -c submodule.recurse=false status", True, "allow", None),
+    ("git -c gpg.format=ssh log -1", True, "allow", None),
+    ("git -c safe.directory='*' status", True, "allow", None),
+    ("git -c http.sslVerify=false ls-remote origin", True, "allow", None),
+    ("git -c push.default=simple status", True, "allow", None),
+    ("git -c core.hooksPath=/tmp/h status", True, "deny", None),
+    ("git -c credential.helper='!x' ls-remote origin", True, "deny", None),
+    ("git -c diff.x.textconv=exiftool diff", True, "deny", None),
+    # O3 removing keys
+    ("git config --unset core.hooksPath", True, "allow", None),
+    ("git config --remove-section alias", True, "allow", None),
+    ("git config --unset-all credential.helper", True, "allow", None),
+    # O4 dry runs
+    ("git add -n .", True, "allow", None),
+    ("git add --dry-run .", True, "allow", None),
+    ("git rm -n f", True, "allow", None),
+    ("git mv -n a b", True, "allow", None),
+    ("git clean -n", True, "allow", None),
+    ("git commit --dry", True, "allow", None),
+    ("git add -- -n f", True, "deny", None),
+    # O5 stat refresh
+    ("git update-index -q --refresh", True, "allow", None),
+    ("git update-index --really-refresh", True, "allow", None),
+    ("git update-index --assume-unchanged f", True, "deny", None),
+    # O7 exec-path query
+    ("git --exec-path", True, "allow", None),
+    ("git --exec-path=", True, "allow", None),
+    ("git --exec-path=/tmp/bin status", True, "deny", None),
 ]
 
 def _nest8():
@@ -1044,7 +1172,7 @@ class ReviewSession7(_Fixture):
                 verdict, line = self.judge(command, loop)
                 self.assertEqual(verdict, want, line)
         self.assertEqual((sum(1 for r in REVIEW_S7 if r[2] == "deny"), sum(1 for r in REVIEW_S7 if r[2] == "allow")),
-                         (94, 53))
+                         (95, 52))
 
 
 class ReviewSession8(_Fixture):
@@ -1061,7 +1189,41 @@ class ReviewSession8(_Fixture):
                 verdict, line = self.judge(r["command"], r["loop"])
                 self.assertEqual(verdict, r["verdict"], line)
         self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
-                          sum(1 for r in rows if "prober" in r)), (1942, 1353, 49))
+                          sum(1 for r in rows if "prober" in r)), (1942, 1349, 49))
+
+
+class ReviewSession9Named(_Fixture):
+    """REVIEW_S9: the triage's named items (F1-F12, F14, O1-O5, O7), both directions."""
+
+    def test_every_named_probe(self):
+        for command, loop, want, cwd in REVIEW_S9:
+            with self.subTest(command=command, loop=loop, cwd=cwd):
+                verdict, line = self.judge(command, loop, cwd)
+                self.assertEqual(verdict, want, line)
+
+    def test_the_remote_and_destructive_lines(self):
+        verdict, line = self.judge("git fetch origin", True)
+        self.assertIn("the container is offline and the loop owns the refs", line)
+        verdict, line = self.judge("rm -rf .git", False)
+        self.assertIn("destroys this repository's history or tree, so refused in every session", line)
+
+
+class ReviewSession9(_Fixture):
+    """C1 stage 4, session 9 (the last guard round before release): every
+    round-5 probe (scratchpad review-guard5/, 4,116 unique rows; the few whose
+    verdict depends on the prober's own directory tree are left to its
+    harness) with the guard's verdict, in tests/fixtures/guard-review-s9.json.
+    `prober` marks a disagreement; docs/c1/STAGE4.md "Session 9" gives each
+    class its reason (a fix declined, a trade-off, or v1.0.x)."""
+
+    def test_every_round_5_probe(self):
+        rows = json.loads((REPO_ROOT / "tests" / "fixtures" / "guard-review-s9.json").read_text(encoding="utf-8"))
+        for r in rows:
+            with self.subTest(command=r["command"], loop=r["loop"], cwd=r.get("cwd")):
+                verdict, line = self.judge(r["command"], r["loop"], r.get("cwd"))
+                self.assertEqual(verdict, r["verdict"], line)
+        self.assertEqual((len(rows), sum(1 for r in rows if r["verdict"] == "deny"),
+                          sum(1 for r in rows if "prober" in r)), (4075, 2779, 381))
 
 
 REVIEW_REFUSED = sum(1 for _c, _l, w in REVIEW_GUARD if w is not None)
