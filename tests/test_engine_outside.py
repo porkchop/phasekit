@@ -1090,6 +1090,60 @@ class StaticPins(unittest.TestCase):
                 self.assertEqual(m, "scripts/phasekit-verify.sh", f"{rel} reads {m} from the project")
 
 
+class VendoredRunTargetRetired(unittest.TestCase):
+    """C1 (D-C1-2, design 1.1): the vendored layout is no longer a RUN target.
+    The fact the shim keys on is `.scaffold/manifest.json` in the tree it would
+    run (an installed vendored project; `phasekit migrate` requires it), with
+    PHASEKIT_PROJECT_DIR unset. A phasekit checkout running its own tree — the
+    suite's vendored layout — carries no manifest and still runs."""
+
+    def setUp(self):
+        from _layout import copy_engine_files
+        self.tmp = Path(tempfile.mkdtemp(prefix="pk-vendored-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tree = self.tmp / "tree"
+        copy_engine_files(self.tree, ("scripts/run-until-done.sh",))
+        _git(self.tree, "init", "-q")
+
+    def run_loop(self, *args, env=None):
+        e = {k: v for k, v in os.environ.items() if k not in ("PHASEKIT_PROJECT_DIR", "PHASEKIT_ENGINE_DIR")}
+        e.update(env or {}, MAX_ITERATIONS="0", PHASEKIT_NO_UPDATE_CHECK="1")
+        return subprocess.run(["bash", str(self.tree / "scripts" / "run-until-done.sh"), *args],
+                              cwd=str(self.tree), capture_output=True, text=True, timeout=120, env=e)
+
+    def test_a_vendored_install_is_refused_naming_the_migration(self):
+        (self.tree / ".scaffold").mkdir()
+        (self.tree / ".scaffold" / "manifest.json").write_text('{"schema_version": 3, "files": []}\n')
+        for args in ((), ("verify",), ("scope",)):
+            with self.subTest(args=args):
+                r = self.run_loop(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("is a vendored phasekit project", r.stderr)
+                self.assertIn("`phasekit migrate --pin <tag>`", r.stderr)
+                self.assertEqual(r.stdout, "")
+
+    def test_a_tree_without_a_manifest_still_runs(self):
+        r = self.run_loop()
+        self.assertNotIn("vendored phasekit project", r.stderr)
+        self.assertNotIn("ModuleNotFoundError", r.stderr)
+
+    def test_a_pinned_project_carrying_a_manifest_is_not_refused(self):
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        _git(proj, "init", "-q")
+        (proj / ".scaffold").mkdir()
+        (proj / ".scaffold" / "manifest.json").write_text("{}\n")
+        r = self.run_loop(env={"PHASEKIT_PROJECT_DIR": str(proj)})
+        self.assertNotIn("vendored phasekit project", r.stderr)
+
+    def test_the_contract_declares_the_retirement(self):
+        m = json.loads((REPO_ROOT / "contracts" / "interface.json").read_text())
+        conv = {c["name"]: c for c in m["conventions"]}["vendored-run-target"]
+        self.assertTrue(conv["retired"].startswith("v1.0.0"))
+        self.assertIn(conv["marker"], (REPO_ROOT / "scripts" / "run-until-done.sh").read_text())
+        self.assertIn("vendored", m["exit_codes"]["scripts/run-until-done.sh"]["codes"]["2"])
+
+
 class ContainerSetupPinned(unittest.TestCase):
     """§9 AC8 against a fake docker, and the per-project config root (P9)."""
 

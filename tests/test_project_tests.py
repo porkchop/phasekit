@@ -429,7 +429,7 @@ class PinnedCheckAndMigrate(EO.EngineFixture):
 
 class TheLoopRecordsIt(unittest.TestCase):
     def _repo(self, files):
-        repo = H.Repo(squash=False)
+        repo = H.Repo(squash=False, pinned=True)  # C1 (D-C1-2): a manifest-bearing tree runs only pinned
         self.addCleanup(repo.cleanup)
         repo.layout.put("scripts/phasekit-surface.py", src=TOOL)
         repo.write(".scaffold/manifest.json", manifest(["scripts/run-until-done.sh", "scripts/phasekit-surface.py"]))

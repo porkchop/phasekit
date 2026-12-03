@@ -364,7 +364,7 @@ class PhasekitCheck(_Scratch):
 
 class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
     def test_the_gate_stays_green_and_boundary_state_names_the_offenders(self):
-        repo = H.Repo(squash=False)
+        repo = H.Repo(squash=False, pinned=True)  # C1 (D-C1-2): a manifest-bearing tree runs only pinned
         self.addCleanup(repo.cleanup)
         repo.layout.put("scripts/phasekit-surface.py", src=TOOL)
         repo.write(".scaffold/manifest.json", manifest(["scripts/run-until-done.sh", "scripts/phasekit-surface.py"]))
@@ -384,7 +384,7 @@ class TheLoopRecordsItAndStaysGreen(unittest.TestCase):
                          [{"test": "tests/test_loop_parse.py", "paths": ["scripts/run-until-done.sh"]}])
 
     def test_a_clean_tree_records_an_empty_list(self):
-        repo = H.Repo(squash=False)
+        repo = H.Repo(squash=False, pinned=True)  # C1 (D-C1-2): a manifest-bearing tree runs only pinned
         self.addCleanup(repo.cleanup)
         repo.layout.put("scripts/phasekit-surface.py", src=TOOL)
         repo.write(".scaffold/manifest.json", manifest(["scripts/run-until-done.sh"]))

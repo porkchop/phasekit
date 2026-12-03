@@ -67,6 +67,10 @@ LOOP = REPO_ROOT / "scripts" / "run-until-done.sh"
 LOOP_REL = "scripts/run-until-done.sh"
 PACKAGE = REPO_ROOT / "phasekit_core"
 HOOKS_MODULE = PACKAGE / "hooks.py"
+# C1 stage 3B: the runner harness moved out of scripts/enrich-project.py into
+# the package; the installer loads it, so it stands for the installer, not the loop.
+RUNNER_MODULE = PACKAGE / "runner.py"
+INSTALLER_REL = "scripts/enrich-project.py"
 CONTAINER_SETUP = REPO_ROOT / "scripts" / "container-setup.sh"
 CHECKER = REPO_ROOT / "scripts" / "phasekit-contracts.py"
 CAPABILITIES = REPO_ROOT / "capabilities" / "project-capabilities.yaml"
@@ -86,7 +90,7 @@ def loop_sources():
     """What the manifest means by scripts/run-until-done.sh since C1: the shim
     and the package it exec's (minus hooks.py, the hooks' module), plus the
     verdict schema the turn hands the CLI."""
-    files = [LOOP] + sorted(p for p in PACKAGE.glob("*.py") if p != HOOKS_MODULE)
+    files = [LOOP] + sorted(p for p in PACKAGE.glob("*.py") if p not in (HOOKS_MODULE, RUNNER_MODULE))
     files.append(PACKAGE / "verdict-schema.json")
     assert len(files) > 5, "the package resolved to no modules — the loop sources are vacuous"
     return files
@@ -108,6 +112,9 @@ def source_text(rel):
     if rel in HOOK_SHIMS:
         assert "phasekit_core.hooks" in strip_comments(text), f"{rel} no longer execs phasekit_core.hooks"
         text += HOOKS_MODULE.read_text(encoding="utf-8")
+    if rel == INSTALLER_REL:
+        assert "phasekit_core.runner" in text, f"{rel} no longer loads phasekit_core.runner"
+        text += RUNNER_MODULE.read_text(encoding="utf-8")
     return text
 
 

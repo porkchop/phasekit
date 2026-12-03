@@ -23,6 +23,14 @@ if [[ -n "${PHASEKIT_PROJECT_DIR:-}" ]]; then
 else
   ROOT_DIR="$ENGINE_DIR"
 fi
+# C1 (D-C1-2, design 1.1): the vendored layout is no longer a RUN target. An
+# installed vendored project carries .scaffold/manifest.json in its own tree
+# (enrich-project.py writes it; `phasekit migrate` requires it); a phasekit
+# checkout running its own tree carries none, so it still runs.
+if [[ -z "${PHASEKIT_PROJECT_DIR:-}" && -f "$ROOT_DIR/.scaffold/manifest.json" ]]; then
+  echo "run-until-done: REFUSED — $ROOT_DIR is a vendored phasekit project (.scaffold/manifest.json: the engine lives in its own tree), and phasekit v1.0.0 runs pinned projects only. Convert it at rest with \`phasekit migrate --pin <tag>\` (gated, one commit), or keep it on the last bash release (v0.32.x)." >&2
+  exit 2
+fi
 exec "${PHASEKIT_PYTHON:-python3}" -I -B -c \
   'import sys; sys.path.insert(0, sys.argv[1]); from phasekit_core.__main__ import entry; entry()' \
   "$ENGINE_DIR" "$ROOT_DIR" "$@"
