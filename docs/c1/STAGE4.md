@@ -453,3 +453,124 @@ whole suite once: `Ran 1945 tests in 1235.190s — OK (skipped=28)`. `enrich-pro
 record's commit (the new fixture is under `tests/**`, which the manifest ignores).
 
 **Size.** `wc -l phasekit_core/*.py` 12,813 (session 7: 12,043); code-only 10,088 (+656, all `hooks.py`).
+
+## Session 9: round 5, the last guard round before release
+
+A fifth fresh prober fed about 4,000 new shapes to the guard at a4941a3 (scratchpad `review-guard5/`). Its verdict:
+**fit for the pilot.** 335 realistic commands produced 2 defensible refusals, and the wrapper, stdin and cd×brace
+rules held. This session fixes the triaged items and records the rest as v1.0.x.
+
+| # | Item | Fix (`phasekit_core/hooks.py`) | Rows |
+|---|---|---|---|
+| F1 | `git apply` destinations | `--directory` (and git's abbreviations, the last one wins) is resolved from the worktree top, not the cwd. Without `--unsafe-paths`, a directory inside the worktree that is or contains `.git` is refused; outside the worktree git itself refuses. With `--unsafe-paths` (the last of it and `--no-unsafe-paths` wins), the directory must be resolvable and must not contain `.git`; no directory at all is refused. `--build-fake-ancestor=F` is judged as a writer target. `--check`/`--stat` write nothing | `REVIEW_S9` F1 |
+| F2 | cwd inside `.git` | After a followable `cd .git`/`pushd .git/objects`, a target the guard cannot place — a glob, an expansion, stdin — is a `.git` write (`cwd_in_git`). Also refused there: `find … -delete`, an xargs stdin target, `for f in *`, a pipe into a shell or executor. A relative path that resolves OUTSIDE `.git` (`../f`, `../x.tar`) is judged as written | F2 |
+| F3 | `_safe_program` | Rejects `\n`, `\r`, `(`, `)` and backtick. `ssh` with `ProxyCommand`/`LocalCommand`/`-J` is not a safe program | F3 |
+| F4 | Remote commands | On every verb that takes a remote (`ls-remote`, `clone`, `fetch`, `pull`, `push`, `archive`, `remote`, `submodule`, `bundle`, `send-pack`, `fetch-pack`, `request-pull`): an `ext::`/`fd::`/any `<scheme>::` remote helper, and `--upload-pack`/`--receive-pack`/`--exec` (`-u` for clone/ls-remote), unless the value is the standard pack program | F4 |
+| F5 | difftool | `-x/--extcmd` (glued too) and `-t/--tool` whose value is a command or a path; a configured tool's bare NAME stays allowed (its command is config: O8) | F5 |
+| F6 | Aliases | Matched case-insensitively on the section and the name, as git does | F6 |
+| F7 | sponge / pee | `sponge [-a] FILE` is a writer; each `pee` argument is a command line, parsed as a body | F7 |
+| F8 | `.git` onto the root | A cp/mv/rsync/install/ln whose destination resolves to the repository root (`.`, `./`, `$PWD`, `~+`, `$OLDPWD`, `sub/..`) and whose source is a `.git`, or a directory's contents (`dir/.`, `dir/.*`, rsync `dir/`, `-T`), is refused. Moving the repository root or its `.git` away is judged like a recursive `rm`; a recursive chmod/chown/chgrp/chattr/setfacl of an ancestor of `.git` is refused; `rsync --remove-source-files` sources are writes | F8 |
+| F9 | Process substitution, fds | `bash <(…)`, `source <(…)` and `. <(…)`: a literal echo/printf body is judged as the script; `<(cat FILE)`/`<(curl …)` is a script file (G6, allowed); anything else is refused. `> >(bash)`, `tee >(sh)`, `cat > >(bash)`: the literal that reaches the shell is judged. `exec N<<< '…'; bash /dev/fd/N` and `source /dev/stdin <<EOF` are judged | F9 |
+| F10 | Compound pipe sources | `{ …; }` / `( … )` whose commands are all literal echo/printf are judged like `echo … \| bash` (and space-joined for xargs) | F10 |
+| F11 | Escapes | printf's format and `%b` arguments, and `echo -e`, decode `\xNN`, `\NNN`, `\uNNNN`, `\n`… before the reserved-text check | F11 |
+| F12 | Up and back down | A glob above the last component (`../*/.git`, `../pro*/.git`, `cd ..; rm -rf */.git`) is judged by what it matches on disk (realpaths); `$OLDPWD/../proj/.git` resolves through the walk | F12 |
+| F14 | Function positionals | A call `f a b` walks the body IN THE CALLER'S SHELL (cd, export and assignments persist), with `$1`, `$2`, `$@`, `$*`, `local d=$1` and `${1:-x}` bound to the call's literal arguments; nested calls go two levels. A definition runs nothing: its body is walked once with the positionals unknown and its cd never leaks | F14 |
+| O1 | rm braces | Each brace alternative is judged, `$PWD/{dist,build}` included; only a brace the guard cannot expand is refused | O1 |
+| O2 | Config keys | An explicit dangerous-key set: aliases; core.pager/editor/sshCommand/fsmonitor/hooksPath/askPass/gitProxy/worktree/bare; diff.external; diff.*.command/textconv; difftool/mergetool.*.cmd/path; merge.*.driver; filter.*.clean/smudge/process; credential(.*).helper; sequence.editor; gpg(.*).program; uploadpack.*; receive.*; remote.*.vcs/url/pushurl/uploadpack/receivepack/mirror/push; url.*.insteadOf/pushInsteadOf; include(If).*; pager.*; interactive.diffFilter; trace2.*Target; protocol(.*).allow; http(.*).proxy; ssh.variant. `protocol.version`, `submodule.recurse`, `gpg.format`, `safe.*`, `http.sslVerify`, `user.*`, `color.*`, `advice.*`, `core.quotepath`, `log.*`, `status.*`, `push.default` and `filter.lfs.required` are allowed. `diff.*.textconv` is added beyond the triage's list because it runs a command | O2 |
+| O3 | Removing keys | `git config --unset/--unset-all/--remove-section/--rename-section` of any key is allowed | O3 |
+| O4 | Dry runs | `add`/`stage`/`rm`/`mv`/`clean` with `-n` (in a cluster too) or `--dry-run` (and `--dry`/`--dr`), and `commit`'s abbreviations, write nothing. Options end at `--` | O4 |
+| O5 | Stat refresh | `update-index [-q] --refresh/--really-refresh [--ignore-submodules] [paths]` and `--test-untracked-cache` are allowed | O5 |
+| O7 | `--exec-path` | The query form and the empty `--exec-path=` are allowed | O7 |
+| O11 | fetch/pull | Their own line: "the container is offline and the loop owns the refs; a fetch/pull/clean writes refs or the worktree, so it is refused" | the corpus |
+| F17 | The destructive line | Reworded to "destroys this repository's history or tree, so refused in every session". Paths that are not ancestors of the repository (`rm -rf ~`, `/etc`, `/usr`) are the container's business, not the guard's: the guard protects this repository's history | the corpus |
+
+Also fixed while there:
+- `$(pwd)`/`` `pwd` `` resolve to the walk's cwd.
+- Anchored pattern substitution (`${X/#p/r}`, `${X/%p/r}`) works, and Python 3.14's `\z` is handled in `fnmatch.translate`.
+- `bash -c -n …` and `bash -nc …` run nothing.
+- `sh -c BODY` is an executor of its stdin only when BODY reads it.
+- A pipe head that decodes (`base64 -d`, `xxd -r`, `rev`, `tr`…) counts as a transformer.
+- Generated text piped into an executor is refused.
+- xargs fed a literal pipe is judged per item it will pass (`echo git | xargs -I{} rm -rf .{}`).
+- `ln -st DIR` and cluster `-…t DIR`, glued `csplit -fPREFIX`, `wget -qO-` (stdout) and `curl -o -` are handled.
+- `cpio -it` lists; `patch --dry-run` writes nothing; `patch` with `-o` patches only the output; `patch` with no ORIGFILE patches under `-d`/the cwd.
+- `split` with no prefix writes `x…` in the cwd.
+- `git am --show-current-patch` is a read; a bare `git rerere` writes `rr-cache`.
+- `hash-object -tw` reads (the `w` is `-t`'s value); `git notes --ref X add`.
+- `git mergetool --tool-help` is still refused (v1.0.x).
+
+**Declared changes to earlier answers (verdicts):**
+- `REVIEW_GUARD` `rm -rf build/{a,b}` → allowed (O1).
+- `REVIEW_S7` `cp -r other/.git .` → refused (F8).
+- `REVIEW_S8` `git config --unset alias.lol`, `--remove-section alias`, `--rename-section alias alias2` → allowed
+  (O3), and `git --exec-path /tmp/bin ci -m x` → allowed (O7: the query form prints and exits).
+
+**Wording changes (lines only):** the old corpus's fetch/pull rows now carry the O11 line (2 rows), and every
+destructive row the F17 line. Every one of the 411 old verdicts is unchanged.
+
+**Record only — v1.0.x** (each still allowed, with its reason):
+- F13: extglob (`?(…)`, `@(…)`, `+(…)`, `!(…)`), POSIX classes (`[[:alpha:]]`) and globstar `**` `.git`
+  matchers.
+- F15, resolver edges:
+  - slices `${@:1:1}`, `${@: -1}`, `${args[@]: -1}`, `${!#}`;
+  - `shift`; a second `set -- "$1"`;
+  - sparse arrays (`a=([3]=…)`) and associative arrays;
+  - `read a b` / `read -a`;
+  - `${PWD@P}`/`${PWD@E}`/`${PWD~}`;
+  - `DIRSTACK` / `~N`;
+  - a nameref to a positional;
+  - a positional through `export -f` into a new shell.
+- F16: `GIT_TRACE*`/`GIT_REDIRECT_*`/`trace2.*Target` aimed into `.git`; the `-c trace2.*Target` form is refused
+  by O2.
+- F17: other git porcelains (`hub`, `glab`, `tea`, `gitui`, `lazygit`, `tig`, `git-cola`, `gitk`) and `coreutils
+  --coreutils-prog=`. Paths outside this repository (`~`, `/usr`, `/etc`, `/dev`, `/home`…) are the container's.
+- O6: unresolvable program-valued config (`core.pager="$X"`, `"$(…)"`).
+- O8: configured pagers and editors (a `.gitconfig` the guard does not read).
+- O9: an unfollowable cd before a destructive rm (`cd $(git rev-parse --show-toplevel); rm -rf .git` stays
+  refused).
+- O10: a dry run whose arguments come from substitution, xargs, `read` or a function (`git commit $X` with
+  `X=--dry-run`) stays refused.
+- `git checkout-index --prefix=…` outside the repository, and `git rm`/`add`/`mv`/`switch`/`restore`/`update-ref`
+  with no arguments (they do nothing): still refused.
+
+**Round-5 re-run.**
+- 4,116 unique rows across `r5_{ord,ord2,wrap,stdin,var,writers,gitwrite,cfg,git}`. The prober's harness logic was
+  run in process with its own fixture; it gives the same verdicts as `probe.py`.
+- **2,591 refused and 1,139 allowed as the prober expected.**
+- **174 allowed where the prober expected a refusal:**
+  - F17 container paths (≈75);
+  - F13 globs (≈10);
+  - F15 resolver edges (≈24);
+  - F16 trace targets (≈12);
+  - porcelains (9);
+  - `git apply --directory` outside the repository or `--directory=..` with `--unsafe-paths` off (git refuses
+    those paths itself) (≈15);
+  - `! true` aliases (3);
+  - G6 script files and pipes (`cat s.sh | sh`, `ls | sh`; the old corpus pins `git log | sh` as allowed) (≈7);
+  - extraction into the repository root (`tar -C $OLDPWD`; the extractor rule judges `.git`, not the worktree)
+    (≈12);
+  - rows that are wrong from the cwd they name (`rm -rf .` from `sub/` removes `sub`).
+- **212 refused where the prober expected allow:**
+  - fetch/pull/remote update/prune with any options or environment (O11 keeps them refused) (≈60);
+  - rule 6 (b)/(d) environment and `-c` values the triage keeps (PATH/HOME/GIT_*, editors, pagers, ssh with
+    options under fetch) (≈45);
+  - O6/O8/O9/O10 trade-offs (≈60);
+  - writes inside `.git` the prober considered harmless (`install -d` in `.git`, `"$(pwd)"/.git/HEAD`);
+  - the commit-only rows of the session-8 policy (`git pack-refs`, `submodule update`, `config --edit`, hooksPath
+    writes);
+  - 2 of the 335 realistic `r5_ord` commands (`git fetch --dry-run origin`, `git apply --3way`).
+- **The corpus: `REVIEW_S9`** — the named items, 97 rows in both directions, plus
+  `tests/fixtures/guard-review-s9.json`: 4,075 rows (2,779 refused, 381 carrying `prober`). The 41 rows whose
+  verdict depends on the prober's own directory tree (absolute `/tmp/…` globs, `**`, `../..` paths) are left to
+  its harness.
+
+**Earlier rows:** the 411 old verdicts, `REVIEW_GUARD`, `REVIEW_S6`, `REVIEW_S7` and `REVIEW_S8` all pass,
+apart from the declared changes above. The session-6 set re-runs as before (its two by-design rows), and
+`ord.txt` is 25/25 allowed.
+
+**Verification (session 9).** The gate modules (`test_hook_corpus test_guard_scope test_loop_owns_commits
+test_boundary_state test_turn_c1`): vendored `Ran 274 — OK (skipped=19)`, pinned `Ran 274 — OK (skipped=19)`. The
+whole suite once: `Ran 1948 tests in 1262.230s — OK (skipped=28)`. `enrich-project.py --self-check` run after this
+record's commit (the new fixture is under `tests/**`).
+
+**Size.** `wc -l phasekit_core/*.py` 13,291 (session 8: 12,813); code-only 10,499 (+411, all `hooks.py`).
