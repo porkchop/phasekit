@@ -46,6 +46,10 @@ sys.path.insert(0, str(REPO_ROOT))
 from phasekit_core import branch as core_branch, prompt as core_prompt  # noqa: E402
 from _core_bridge import bash_prelude  # noqa: E402
 
+
+def _core_src(obj):
+    return inspect.getsource(obj)
+
 CORE_MODULES = ("branch", "commit", "landing", "loop", "wrapup", "gate", "recover", "cli", "turn", "prompt", "watchdog")
 SOURCE = "".join(inspect.getsource(__import__("phasekit_core." + n, fromlist=["x"])) for n in CORE_MODULES)
 
@@ -531,26 +535,77 @@ class Pending(Fixture):
 
 
 class StructuralPins(unittest.TestCase):
-    _STAGE3 = ("C1 stage 3: a bash-text pin on the loop body's order; the same ordering facts are judged on "
-               "phasekit_core by tests/test_boundary_state.py CoreStructuralPins (test_every_entry_point_calls_"
-               "land_boundary, test_completion_is_terminal_at_every_landing_site_and_the_loop_top, "
-               "test_the_sequence_keeps_every_gate); this pin's own rewrite is pending")
+    # C1 stage 3: the four loop-order pins below were bash-text pins on the
+    # loop body; they read the ported functions now (phasekit_core), same
+    # facts. tests/test_boundary_state.py CoreStructuralPins holds the
+    # neighbouring ones (every entry point calls land_boundary; completion is
+    # terminal at every landing site).
 
-    @unittest.skip(_STAGE3)
     def test_commit_path_squashes_approval_class_commits_before_push(self):
-        pass
+        block = _core_src(__import__("phasekit_core.commit", fromlist=["x"])._commit_from_artifact)
+        i = block.index('r = git("commit", "-m", msg, "-m", phasekit_trailers(trailer_kind, file))')
+        j = block.index("if branch.squash_applies_to(file):")
+        k = block.rindex("branch.auto_push_if_enabled()")
+        self.assertTrue(i < j < k)
+        self.assertIn('if not branch.squash_to_target(msg, 1, phasekit_trailers("squash", file)):', block)
+        # MINOR-10: a refused squash still pushes the branch commit under AUTO_PUSH
+        refuse = block.index("if not branch.squash_to_target(msg, 1, ")
+        self.assertIn("branch.auto_push_if_enabled()", block[refuse:block.index("return 1", refuse)])
 
-    @unittest.skip(_STAGE3)
     def test_work_branch_is_ensured_before_stranded_recovery_and_catch_up_after(self):
-        pass
+        """Re-aimed for v0.14.5: the stranded-artifact recovery and the
+        catch-up squash are ONE loop-start call (land_boundary, context
+        stranded). The work branch is ensured before any loop-made commit, and
+        the recovery runs before the first iteration."""
+        body = _core_src(__import__("phasekit_core.loop", fromlist=["x"])._body)
+        head = body.index("if not branch.ensure_work_branch():")
+        arm = body.index("recover.recovery_arm()")
+        catch_up = body.index('landing.land_boundary(recover_from, "stranded", 1)', arm)
+        loop = body.index("while iteration <= S.MAX_ITERATIONS:")
+        self.assertTrue(head < arm < catch_up < loop)
+        rec = _core_src(__import__("phasekit_core.recover", fromlist=["x"]).recovery_arm)
+        stranded = rec.index('if landing.completion_record_claims() and artifact_never_landed(pc):')
+        self.assertLess(stranded, rec.index("elif branch.squash_pending():"),
+                        "a stranded completion is the first question; the catch-up squash is one arm of the same call")
 
-    @unittest.skip(_STAGE3)
     def test_every_successful_finish_passes_through_the_completion_squash(self):
-        pass
+        """Every finish follows a land_boundary call whose rc 0/2 means step 7
+        (rested) was PROVEN. Four in the loop (loop-start recovery, the
+        in-loop completion, the final-phase approval, the no-artifact
+        fall-through recording a final-phase completion) and the fifth,
+        landing.finish_complete — the one exit for a complete iteration."""
+        loop = _core_src(__import__("phasekit_core.loop", fromlist=["x"]))
+        finishes = [m.start() for m in re.finditer(r'out\("Run finished successfully\."\)', loop)]
+        self.assertEqual(len(finishes), 4)
+        fin = _core_src(__import__("phasekit_core.landing", fromlist=["x"]).finish_complete)
+        self.assertEqual(len(re.findall(r'out\("Run finished successfully\."\)', fin)), 1)
+        self.assertEqual(len(re.findall(r"Run finished successfully\.", SOURCE)), 5,
+                         "no other finish anywhere in the package")
+        for pos in finishes:
+            window = loop[max(0, pos - 1400):pos]
+            self.assertIn("landing.land_boundary(", window)
+            self.assertIn("crc in (0, 2)", window)
+        # and the sequence's own step 7 is where the rest happens
+        fn = _core_src(__import__("phasekit_core.landing", fromlist=["x"]).boundary_do)
+        seven = fn[fn.index("if step == 7:"):]
+        self.assertIn("branch.rest_on_target()", seven)
+        self.assertIn("branch.clear_consumed_batons_at_completion()", seven)
 
-    @unittest.skip(_STAGE3)
     def test_catch_up_of_a_completion_finishes_the_run_instead_of_entering_the_loop(self):
-        pass
+        """MAJOR-2 (v0.14.0 review): a caught-up completion must not fall into
+        the while loop, whose cleanup deletes project-complete.json. The
+        catch-up is the loop-start recovery block; a final boundary that lands
+        finishes the run there, and a refused squash branches on
+        BRANCH_INTEGRITY_BLOCKED (never on the blocked file's presence —
+        MINOR-3)."""
+        body = _core_src(__import__("phasekit_core.loop", fromlist=["x"])._body)
+        block = body[body.index("# --- loop-start recovery"):body.index("while iteration <= S.MAX_ITERATIONS:")]
+        self.assertIn("elif branch.squash_pending():",
+                      _core_src(__import__("phasekit_core.recover", fromlist=["x"]).recovery_arm))
+        self.assertIn("if landing.boundary_final() and os.path.isfile(pc) and not recover.artifact_never_landed(pc):", block)
+        self.assertIn('out("Run finished successfully.")', block)
+        self.assertIn("elif S.BRANCH_INTEGRITY_BLOCKED == 1:", block)
+        self.assertNotIn('os.path.isfile(S.art("phase-blocked.json")):', block)
 
     def test_work_branch_is_ensured_before_the_heal_commit(self):
         # MINOR-6: the heal commit is a loop-made commit; it rides the branch.

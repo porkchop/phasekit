@@ -534,149 +534,189 @@ class WatchdogWiring(unittest.TestCase):
 # commit_pending_approval_first, 2718, is reachable solely through boundary_do,
 # which the kill path never calls — it moved with its neighbour all the same)
 # — and green on the fix.
+#
+# C1 stage 3: the watchdog child is an os.fork of the whole Python process
+# (watchdog.arm_deadline_watchdog, C1-DEVIATION 6), so "defined before the
+# fork" no longer exists — every module is fully imported before the arm.
+# The incident's CLASS survives in Python as a name the kill path references
+# that does not resolve when it runs (a NameError / AttributeError, caught by
+# the child's own `except BaseException` and so as silent as `command not
+# found` was). The pin is the same construction: walk the transitive call
+# graph of the ported package from the fork body (watchdog._child) by AST —
+# a module-level function, `module.fn` on a phasekit_core module, a
+# function-local `from . import` — and assert every name resolves.
 
-FUNC_DEF_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) *\{")
-
-
-def _strip_comments(text):
-    out = []
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        out.append(re.sub(r"(^|\s)#.*$", r"\1", line))
-    return "\n".join(out)
-
-
-def function_index(source):
-    """name -> (definition line, 1-based; the text through its closing brace).
-
-    Top-level `name() {` … `}` only, the delimiters _extract uses; a nested
-    helper (the fork's own _sleep_until) belongs to its parent's body.
-    """
-    lines = source.splitlines()
-    funcs, i = {}, 0
-    while i < len(lines):
-        m = FUNC_DEF_RE.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        j = i + 1
-        while j < len(lines) and lines[j] != "}":
-            j += 1
-        funcs[m.group(1)] = (i + 1, "\n".join(lines[i:j + 1]))
-        i = j + 1
-    return funcs
+import ast as _ast  # noqa: E402
+import builtins as _builtins  # noqa: E402
+import importlib as _importlib  # noqa: E402
+import textwrap as _textwrap  # noqa: E402
+import types as _types  # noqa: E402
 
 
-def top_level_call_line(source, funcs, name):
-    """Line of the first call to `name` that sits outside every function body."""
-    spans = [(start, start + body.count("\n")) for start, body in funcs.values()]
-    for n, line in enumerate(source.splitlines(), 1):
-        if re.match(rf"^\s*{re.escape(name)}\b", line) and not any(a <= n <= b for a, b in spans):
-            return n
-    raise AssertionError(f"no top-level call to {name} in the loop")
+def _bound_names(tree):
+    names = set()
+    for n in _ast.walk(tree):
+        if isinstance(n, _ast.arg):
+            names.add(n.arg)
+        elif isinstance(n, _ast.Name) and isinstance(n.ctx, (_ast.Store, _ast.Del)):
+            names.add(n.id)
+        elif isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+            names.add(n.name)
+        elif isinstance(n, _ast.ExceptHandler) and n.name:
+            names.add(n.name)
+        elif isinstance(n, (_ast.Global, _ast.Nonlocal)):
+            names.update(n.names)
+    return names
 
 
-def watchdog_fork_body(funcs):
-    """The `( … ) >>…deadline-watchdog.log 2>&1 </dev/null &` subshell."""
-    assert "arm_deadline_watchdog" in funcs, (
-        "arm_deadline_watchdog is not indexed as a top-level `name() {` … `}` definition")
-    body = funcs["arm_deadline_watchdog"][1].splitlines()
-    open_at = body.index("  (")
-    close_at = next(i for i, line in enumerate(body) if line.startswith("  ) >>"))
-    return "\n".join(body[open_at + 1:close_at])
+def _local_imports(tree, mod):
+    found = {}
+    pkg = mod.__package__ or mod.__name__.rpartition(".")[0]
+    for n in _ast.walk(tree):
+        if isinstance(n, _ast.ImportFrom):
+            base = _importlib.import_module("." * n.level + (n.module or ""), pkg) if n.level \
+                else _importlib.import_module(n.module)
+            for a in n.names:
+                v = getattr(base, a.name, None)
+                found[a.asname or a.name] = v if v is not None else _importlib.import_module(base.__name__ + "." + a.name)
+        elif isinstance(n, _ast.Import):
+            for a in n.names:
+                top = a.name.split(".")[0]
+                found[a.asname or top] = _importlib.import_module(a.name if a.asname else top)
+    return found
 
 
-def reached_functions(root_text, funcs):
-    seen, todo = set(), [root_text]
+def core_call_graph(root, prefix="phasekit_core"):
+    """(reached "module.qualname" set, unresolved [(where, name)], opaque
+    [functions whose source could not be parsed]) from the function `root`,
+    following only functions whose module starts with `prefix`."""
+    reached, unresolved, opaque, todo = set(), set(), [], [root]
+
+    def ours(obj):
+        return isinstance(obj, _types.FunctionType) and (obj.__module__ or "").startswith(prefix)
     while todo:
-        text = _strip_comments(todo.pop())
-        for tok in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", text)):
-            if tok in funcs and tok not in seen:
-                seen.add(tok)
-                todo.append(funcs[tok][1])
-    return seen
+        fn = todo.pop()
+        where = "%s.%s" % (fn.__module__.rpartition(".")[2], fn.__qualname__)
+        if where in reached:
+            continue
+        reached.add(where)
+        mod = sys.modules[fn.__module__]
+        try:
+            tree = _ast.parse(_textwrap.dedent(inspect.getsource(fn)))
+        except (OSError, TypeError, SyntaxError, IndentationError):
+            opaque.append(where)
+            continue
+        local, imports = _bound_names(tree), _local_imports(tree, mod)
+
+        def resolve(name):
+            if name in imports:
+                return True, imports[name]
+            if name in mod.__dict__:
+                return True, mod.__dict__[name]
+            return (name in local or hasattr(_builtins, name)), None
+        for n in _ast.walk(tree):
+            if isinstance(n, _ast.Name) and isinstance(n.ctx, _ast.Load):
+                ok, v = resolve(n.id)
+                if not ok:
+                    unresolved.add((where, n.id))
+                elif ours(v):
+                    todo.append(v)
+            elif (isinstance(n, _ast.Attribute) and isinstance(n.ctx, _ast.Load)
+                  and isinstance(n.value, _ast.Name)):
+                ok, v = resolve(n.value.id)
+                if ok and isinstance(v, _types.ModuleType) and v.__name__.startswith(prefix):
+                    if not hasattr(v, n.attr):
+                        unresolved.add((where, "%s.%s" % (n.value.id, n.attr)))
+                    elif ours(getattr(v, n.attr)):
+                        todo.append(getattr(v, n.attr))
+    return reached, sorted(unresolved), opaque
 
 
-def fork_visibility(source):
-    """(arm line, reached function names, [(name, definition line)] defined
-    AFTER the arm line — the ones the fork cannot see)."""
-    funcs = function_index(source)
-    arm = top_level_call_line(source, funcs, "arm_deadline_watchdog")
-    reached = reached_functions(watchdog_fork_body(funcs), funcs)
-    late = sorted((name, funcs[name][0]) for name in reached if funcs[name][0] > arm)
-    return arm, reached, late
-
-
-def definitions_before_arm(source):
-    """Every top-level function definition that precedes the arm line, in
-    file order — exactly the function set the fork inherits, and nothing the
-    main line executes."""
-    funcs = function_index(source)
-    arm = top_level_call_line(source, funcs, "arm_deadline_watchdog")
-    return "\n".join(body for start, body in sorted(funcs.values()) if start < arm)
-
-
-@unittest.skip("C1 stage 3: a bash-only hazard — functions defined after the watchdog's fork are invisible to the "
-               "forked subshell; the watchdog child is a fork of the whole Python module (C1-DEVIATION 6), so "
-               "there is no definition order to pin. Retired with the bash at stage 5; LastResortCommitAsTheForkSeesIt "
-               "keeps the behaviour (the kill path runs the ported functions).")
 class ForkVisibility(unittest.TestCase):
-    """The call-graph pin (v0.14.6)."""
+    """The call-graph pin (v0.14.6), on the ported package (C1 stage 3)."""
 
     def test_every_function_the_watchdog_fork_reaches_is_defined_before_the_fork(self):
-        arm, _reached, late = fork_visibility(SOURCE)
+        # The fork is of the whole process, after every import: the arm
+        # forks and the child runs _child in-process (no exec, no re-import).
+        self.assertLess(ARM_FN.index("pid = os.fork()"), ARM_FN.index("_child(parent, deadline, lead, ty, tcb, lastresort, arm_at)"))
+        self.assertNotRegex(ARM_FN, r"os\.exec|subprocess", "the child is the forked module, never a fresh program")
+        # ...and every name the child's graph reaches resolves when it runs.
+        _reached, unresolved, opaque = core_call_graph(core_watchdog._child)
         self.assertEqual(
-            late, [],
-            "defined AFTER the top-level arm_deadline_watchdog call (line %d), so the "
-            "forked watchdog cannot see them — `command not found` on the kill path: %s"
-            % (arm, ", ".join(f"{n} (line {ln})" for n, ln in late)),
-        )
+            unresolved, [],
+            "names the forked watchdog references that do not resolve — a NameError/AttributeError "
+            "on the kill path, swallowed by the child's except: %s"
+            % ", ".join(f"{name} (in {where})" for where, name in unresolved))
+        self.assertEqual(opaque, [], "functions on the fork's graph whose source the pin could not read")
 
     def test_the_parser_indexes_every_definition(self):
-        # Review MINOR-2 (v0.14.6): function_index understands exactly the
-        # `name() {` … `}` shape. A definition in any other shape (`function
-        # name {`, `name () {`, a one-line `name() { …; }`) or a heredoc with
-        # a column-0 `}` would be swallowed silently and the walk would go
-        # GREEN past a real late definition — so the counts must agree, and
-        # a future edit in another shape turns into a loud red here.
-        # Column-0 definitions only: an INDENTED definition is a nested helper
-        # (the fork's own _sleep_until, _boundary_write's _boundary_write_locked)
-        # whose text is part of its parent's body and is walked with it.
-        indexed = len(function_index(SOURCE))
-        def_shaped = len(re.findall(r"^(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{", SOURCE, re.M))
-        bare_close = len(re.findall(r"^\}$", SOURCE, re.M))
-        self.assertEqual((indexed, def_shaped, bare_close), (indexed, indexed, indexed),
-                         "a function definition the pin's parser cannot index (indexed, "
-                         "definition-shaped lines, bare closing braces)")
+        # Review MINOR-2 (v0.14.6), on the package: the walk reads functions
+        # through inspect + ast; one it cannot read would be skipped silently
+        # and the walk would go GREEN past it. Every module-level `def` of
+        # module the loop process imports (the set the fork inherits; plan.py
+        # and learnings.py are programs the loop runs, not modules) must be a
+        # function attribute whose source parses.
+        indexed = 0
+        names = sorted(k for k in sys.modules if k.startswith("phasekit_core.") and k != "phasekit_core.__main__")
+        self.assertIn("phasekit_core.wrapup", names)
+        for qual in names:
+            mod = sys.modules[qual]
+            tree = _ast.parse(inspect.getsource(mod))
+            for node in tree.body:
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    with self.subTest(function=f"{qual}.{node.name}"):
+                        fn = getattr(mod, node.name, None)
+                        self.assertIsInstance(fn, _types.FunctionType)
+                        _ast.parse(_textwrap.dedent(inspect.getsource(fn)))
+                        indexed += 1
         self.assertGreater(indexed, 50)
 
     def test_the_walk_reaches_the_kill_path(self):
-        # Not vacuous: the graph from the subshell body must contain the
+        # Not vacuous: the graph from the fork body must contain the
         # last-resort commit and everything v0.14.5's clause depends on.
-        _arm, reached, _late = fork_visibility(SOURCE)
-        for name in ("deadline_lastresort_commit", "artifact_never_landed", "normalize_deferral_keys",
-                     "boundary_mark_killed", "_disarm_deploy_artifact", "unstage_transient_adds"):
+        reached, _unresolved, _opaque = core_call_graph(core_watchdog._child)
+        for name in ("wrapup.deadline_lastresort_commit", "recover.artifact_never_landed",
+                     "commit.normalize_deferral_keys", "journal.boundary_mark_killed",
+                     "wrapup._disarm_deploy_artifact", "commit.unstage_transient_adds"):
             self.assertIn(name, reached)
 
     def test_the_pin_names_a_late_definition(self):
-        synthetic = "\n".join([
-            "early_helper() {", "  :", "}",
-            "arm_deadline_watchdog() {",
-            "  early_helper",
-            "  (",
-            "    # late_helper mentioned in a comment does not count",
-            "    late_helper   # trailing comment",
-            "  ) >>\"$log\" 2>&1 </dev/null &",
-            "}",
-            'arm_deadline_watchdog "$deadline"',
-            "late_helper() {", "  early_helper", "  :", "}",
+        # The pin's own red: a synthetic module whose fork body reaches, through
+        # an early helper, a name that never resolves and a missing module
+        # attribute; a name only in a comment or a string does not count.
+        d = Path(tempfile.mkdtemp(prefix="pk-fork-pin-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, True))
+        pkg = d / "pk_fork_synth"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        (pkg / "other.py").write_text("def present():\n    return 1\n")
+        (pkg / "main.py").write_text("\n".join([
+            "from . import other",
             "",
-        ])
-        arm, reached, late = fork_visibility(synthetic)
-        self.assertEqual(arm, 11)
-        self.assertEqual(late, [("late_helper", 12)])
-        self.assertIn("early_helper", reached, "reached through the late helper's body")
+            "def early_helper():",
+            "    other.present()",
+            "    return late_helper()",
+            "",
+            "def child():",
+            "    # gone_in_a_comment() does not count",
+            "    note = 'gone_in_a_string()'",
+            "    early_helper()",
+            "    other.missing()",
+            "    return note",
+            "",
+            "def late_helper():",
+            "    return never_defined()",
+            "",
+        ]))
+        sys.path.insert(0, str(d))
+        self.addCleanup(sys.path.remove, str(d))
+        mod = _importlib.import_module("pk_fork_synth.main")
+        self.addCleanup(lambda: [sys.modules.pop(k) for k in list(sys.modules) if k.startswith("pk_fork_synth")])
+        reached, unresolved, opaque = core_call_graph(mod.child, prefix="pk_fork_synth")
+        self.assertEqual(unresolved, [("main.child", "other.missing"), ("main.late_helper", "never_defined")])
+        self.assertIn("main.late_helper", reached, "reached through the early helper's body")
+        self.assertIn("other.present", reached)
+        self.assertEqual(opaque, [])
 
 
 class LastResortCommitAsTheForkSeesIt(unittest.TestCase):
