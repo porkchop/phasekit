@@ -1821,7 +1821,7 @@
     "scripts/run-until-done.sh": {
       "codes": {
         "0": "finished cleanly: project completion committed, wrap-up sentinel honoured, deadline pacing wrapped up, or stranded work recovered with nothing left to do",
-        "1": "loop-owned failure: a required command (jq, git) is missing, or the session ended with NO verdict artifact and the loop cannot dispatch (the silence failure the Stop hook exists to prevent)",
+        "1": "loop-owned failure: a required command (jq, git) is missing, or the session ended with NO verdict artifact and the loop cannot dispatch (the silence failure the Stop hook exists to prevent); C1: NO verdict means neither the artifact nor the turn's structured verdict (PHASEKIT_VERDICT_OUT), after the one re-ask by --resume on a dirty tree",
         "2": "stopped, external input required: phase-blocked.json present, a commit was blocked, or a light-mode run escalated",
         "3": "MAX_ITERATIONS reached without project completion (light mode also writes light-escalation.json with trigger iteration_cap)"
       },
@@ -1829,7 +1829,7 @@
     },
     "scripts/run-phase.sh": {
       "codes": {
-        "1": "usage error: no prompt-file argument, or the prompt file does not exist",
+        "1": "usage error: no prompt-file argument, or the prompt file does not exist; C1: the verdict schema PHASEKIT_VERDICT_SCHEMA names is missing or not JSON (the turn is refused before any model call), or the claude CLI does not accept --json-schema / --append-system-prompt-file (one line naming the flag)",
         "7": "v0.19.0, a pinned run only: the turn was REFUSED before any model call — the guard self-check failed (the engine's plugin is missing, did not load, or its command guard did not refuse); never a CLI failure, nothing ran"
       },
       "passthrough": "Otherwise the claude CLI's exit status, unmodified (pipefail); nothing is remapped."

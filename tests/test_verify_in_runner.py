@@ -149,6 +149,9 @@ class Fixture(unittest.TestCase):
                 dest = self.engine / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(REPO_ROOT / rel, dest)
+            # C1: the shim's loop is the package beside scripts/ (as _layout.Layout.put copies it)
+            shutil.copytree(REPO_ROOT / "phasekit_core", self.engine / "phasekit_core",
+                            ignore=shutil.ignore_patterns("__pycache__"))
             (self.engine / ".engine-version").write_text(PIN_TAG + "\n")
         else:
             subprocess.run([sys.executable, str(ENRICH), str(self.project)],

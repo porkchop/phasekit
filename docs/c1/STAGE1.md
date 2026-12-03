@@ -45,6 +45,8 @@ structured verdict) is stage 2.
 
 ## Not yet ported (stage 2/3 worklist)
 
+(Stage 2 closed the turn, the modes and the re-entries; `docs/c1/STAGE2.md` holds the current list.)
+
 Each absence says so out loud (`run-until-done: C1 stage 1: … is not yet ported`)
 when it would have run; none is silent.
 

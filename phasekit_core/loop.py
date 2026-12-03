@@ -107,6 +107,25 @@ def clear_scratch_at_iteration_start():
         pass
 
 
+def docs_size_advisory():
+    """docs_size_advisory (8058-8073): one stderr line naming every top-level
+    docs/*.md (LEARNINGS and archives excluded) over PHASEKIT_DOC_WARN_KB."""
+    docs = os.path.join(S.ROOT_DIR, "docs")
+    dkb = os.environ.get("PHASEKIT_DOC_WARN_KB", "") or "40"
+    if dkb.isdigit() and os.path.isdir(docs):
+        over = []
+        import glob
+        for f in sorted(glob.glob(os.path.join(docs, "*.md"))):
+            b = os.path.basename(f)
+            if b.startswith("LEARNINGS") or "archive" in b.lower():
+                continue
+            kb = os.path.getsize(f) // 1024
+            if kb >= int(dkb):
+                over.append("docs/%s %d KB" % (b, kb))
+        if over:
+            err("run-until-done: note — document(s) over the %s KB advisory budget: %s. Every session pays to carry what it reads; a living document states current behaviour and keeps its history in git (docs/QUALITY_GATES.md \"Spec integrity gate\"). Advisory only." % (dkb, "; ".join(over)))
+
+
 def check_for_scaffold_update():
     """check_for_scaffold_update (95-160): best-effort, never blocks."""
     if os.environ.get("PHASEKIT_NO_UPDATE_CHECK", "") == "1":
@@ -345,20 +364,7 @@ def _body(first, rest):
     if os.path.isfile(learnings) and warn_kb.isdigit():
         if os.path.getsize(learnings) // 1024 >= int(warn_kb):
             not_ported("the LEARNINGS size advisory")
-    docs = os.path.join(S.ROOT_DIR, "docs")
-    dkb = os.environ.get("PHASEKIT_DOC_WARN_KB", "") or "40"
-    if dkb.isdigit() and os.path.isdir(docs):
-        over = []
-        import glob
-        for f in sorted(glob.glob(os.path.join(docs, "*.md"))):
-            b = os.path.basename(f)
-            if b.startswith("LEARNINGS") or "archive" in b.lower():
-                continue
-            kb = os.path.getsize(f) // 1024
-            if kb >= int(dkb):
-                over.append("docs/%s %d KB" % (b, kb))
-        if over:
-            err("run-until-done: note — document(s) over the %s KB advisory budget: %s. Every session pays to carry what it reads; a living document states current behaviour and keeps its history in git (docs/QUALITY_GATES.md \"Spec integrity gate\"). Advisory only." % (dkb, "; ".join(over)))
+    docs_size_advisory()
     # --- iteration-mode resolution (8075-8125) ---
     if S.ITERATION_MODE == "light" and not prompt.light_verify_configured():
         out("run-until-done: light mode requested but the verify gate is absent or still the stub (PHASEKIT_VERIFY_CONFIGURED=1 required) — running standard mode instead.")

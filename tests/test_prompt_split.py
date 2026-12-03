@@ -310,7 +310,12 @@ class GuardProbeOnce(unittest.TestCase):
 
 class DocsSizeAdvisory(unittest.TestCase):
     def run_advisory(self, root: Path, **env):
-        script = (f'ROOT_DIR="{root}"\n' + _extract(LOOP, "docs_size_advisory") + "\ndocs_size_advisory")
+        # C1 stage 2: the ported loop.docs_size_advisory, through the bridge
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _core_bridge import bash_prelude
+        script = (f'ROOT_DIR="{root}"\n' + bash_prelude({"docs_size_advisory": "loop.docs_size_advisory"})
+                  + "\ndocs_size_advisory")
         e = {k: v for k, v in os.environ.items() if not k.startswith("PHASEKIT_")}
         e.update(env)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e)
