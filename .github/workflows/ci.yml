@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: python3 -m pip install --upgrade pip pyyaml
 
+      - name: Install shfmt (the command guard's parser, pinned by .devcontainer/Dockerfile)
+        run: bash tests/install-shfmt.sh "$RUNNER_TEMP/shfmt-bin" >> "$GITHUB_ENV"
+
       - name: File-registration self-check
         run: python3 scripts/enrich-project.py --self-check
 
@@ -43,6 +46,9 @@ jobs:
 
       - name: Install dependencies
         run: python3 -m pip install --upgrade pip pyyaml
+
+      - name: Install shfmt (the command guard's parser, pinned by .devcontainer/Dockerfile)
+        run: bash tests/install-shfmt.sh "$RUNNER_TEMP/shfmt-bin" >> "$GITHUB_ENV"
 
       - name: Loop-behaviour tests, pinned layout
         run: bash tests/run-layouts.sh pinned

@@ -182,6 +182,8 @@ class EngineFixture(unittest.TestCase):
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "GIT_CONFIG_NOSYSTEM": "1",
         })
+        if os.environ.get("PHASEKIT_SHFMT"):   # C1 (design 5.1): the guard's parser override
+            e["PHASEKIT_SHFMT"] = os.environ["PHASEKIT_SHFMT"]
         e.update({k: v for k, v in extra.items() if v is not None})
         for k, v in extra.items():
             if v is None:
@@ -325,6 +327,12 @@ class Init(EngineFixture):
 
 
 class HostLoopPinned(EngineFixture):
+    def setUp(self):
+        # C1 (design 5.1): a pinned turn's guard probe requires shfmt under the loop
+        from _layout import require_shfmt
+        require_shfmt()
+        super().setUp()
+
     """§9 AC2 + the cross-talk audit: a pinned project with NO engine file,
     the engine read-only, one loop pass lands one commit; nothing under the
     engine changes and the commit carries no engine path."""
@@ -474,6 +482,12 @@ class PinnedLayoutWins(EngineFixture):
 
 
 class GuardFailsClosed(EngineFixture):
+    def setUp(self):
+        # C1 (design 5.1): a pinned turn's guard probe requires shfmt under the loop
+        from _layout import require_shfmt
+        require_shfmt()
+        super().setUp()
+
     """The plugin's guard must be PROVEN live before every pinned turn; when
     it cannot be, the turn is refused — never run unguarded."""
 
@@ -1334,6 +1348,37 @@ class PluginDispatcher(unittest.TestCase):
         r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok")
         self.assertEqual(r.returncode, 2)
         self.assertEqual(f.read_text(), "tok ok\n")
+
+    def test_under_the_loop_the_probe_requires_shfmt(self):
+        # C1 stage 3B (design 5.1): without a parser the guard refuses EVERY
+        # command under the loop — the two refusals alone would pass. The probe
+        # fails (run-phase.sh: exit 7, no model call) and names shfmt.
+        p = self.tmp / "probe-noparser"
+        p.mkdir()
+        f = self.tmp / "probe-noparser.out"
+        loop = {"PHASEKIT_ARTIFACTS_DIR": str(p / "artifacts"), "PHASEKIT_ITER_MARKER": str(p / "marker")}
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok",
+                      PHASEKIT_SHFMT="/nonexistent/shfmt", **loop)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(f.read_text().startswith("FAIL "), f.read_text())
+        self.assertIn("shfmt", f.read_text())
+        self.assertIn("phasekit guard probe: FAILED", r.stderr)
+        self.assertIn("shfmt", r.stderr)
+        # interactively (not under the loop) the parser is not required
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok",
+                      PHASEKIT_SHFMT="/nonexistent/shfmt")
+        self.assertEqual(f.read_text(), "tok ok\n")
+
+    def test_under_the_loop_the_probe_passes_with_shfmt(self):
+        from _layout import NEEDS_SHFMT, shfmt_available
+        if not shfmt_available():
+            self.skipTest(NEEDS_SHFMT)
+        p = self.tmp / "probe-parser"
+        p.mkdir()
+        f = self.tmp / "probe-parser.out"
+        loop = {"PHASEKIT_ARTIFACTS_DIR": str(p / "artifacts"), "PHASEKIT_ITER_MARKER": str(p / "marker")}
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok", **loop)
+        self.assertEqual(f.read_text(), "tok ok\n", r.stderr)
 
     def test_the_probe_is_inert_without_its_variable(self):
         p = self.tmp / "probe2"

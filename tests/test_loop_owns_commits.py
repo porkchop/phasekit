@@ -57,7 +57,7 @@ SCRATCH = "artifacts/scratch/"
 sys.path.insert(0, str(REPO_ROOT))
 from phasekit_core import hooks as HOOKS  # noqa: E402
 SHFMT = HOOKS.shfmt_path()
-NEEDS_SHFMT = ("C1 stage 3: the command guard parses with shfmt (mvdan/sh v3.15.0) and neither PHASEKIT_SHFMT "
+NEEDS_SHFMT = ("needs shfmt (design 5.1): the command guard parses with shfmt (mvdan/sh v3.15.0) and neither PHASEKIT_SHFMT "
                "nor PATH provides it — set PHASEKIT_SHFMT=<path> or install shfmt to run the guard's facts")
 NO_SHFMT = {"PHASEKIT_SHFMT": "/nonexistent/shfmt"}     # set but unusable: no parser, never a PATH fallback
 

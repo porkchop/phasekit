@@ -47,7 +47,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from phasekit_core import hooks  # noqa: E402
 
 SHFMT = hooks.shfmt_path()
-NEEDS_SHFMT = ("C1 stage 3: shfmt (mvdan/sh v3.15.0) is not available — set PHASEKIT_SHFMT=<path> or put shfmt "
+NEEDS_SHFMT = ("needs shfmt (design 5.1): shfmt (mvdan/sh v3.15.0) is not available — set PHASEKIT_SHFMT=<path> or put shfmt "
                "on PATH; the parser-based guard's corpus needs it (the fail-closed class runs without it)")
 NO_SHFMT = "/nonexistent/shfmt"
 
@@ -691,6 +691,35 @@ class TheImageCarriesThePinnedParser(unittest.TestCase):
         self.assertIn("ARG SHFMT_VERSION=", vic)
         self.assertIn('the image\'s shfmt is not the pinned one', vic)
         self.assertIn('"tests.test_hook_corpus"', vic)
+
+    def test_ci_installs_the_same_pinned_parser_before_every_test_step(self):
+        # C1 stage 3B (design 5.1): CI runs the guard on the real parser — the
+        # Dockerfile's version and amd64 digest, read from it (one source).
+        import re
+        script = (REPO_ROOT / "tests" / "install-shfmt.sh").read_text()
+        df = (REPO_ROOT / ".devcontainer" / "Dockerfile").read_text()
+        for arg in ("SHFMT_VERSION", "SHFMT_SHA256_AMD64"):
+            self.assertIn("sed -n 's/^ARG %s=//p' .devcontainer/Dockerfile" % arg, script)
+            self.assertRegex(df, r"(?m)^ARG %s=\S+$" % arg, "the line the script reads")
+        self.assertLess(script.index("sha256sum -c -"), script.index("chmod 0755"))
+        self.assertIn('--version)" == "v${v}"', script)
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        jobs = re.split(r"(?m)^  [a-z-]+:\n", ci.split("\njobs:\n", 1)[1])[1:]
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            i = job.index("bash tests/install-shfmt.sh")
+            self.assertIn('>> "$GITHUB_ENV"', job[i:i + 120])
+            for step in ("python3 -m unittest", "bash tests/run-layouts.sh"):
+                if step in job:
+                    self.assertLess(i, job.index(step))
+        pinned = os.environ.get("PHASEKIT_SHFMT", "")
+        if pinned and os.path.isfile(pinned):   # a host or CI copy: it IS the pinned binary
+            import hashlib
+            sha = re.search(r"(?m)^ARG SHFMT_SHA256_AMD64=(\S+)$", df).group(1)
+            with open(pinned, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            if os.uname().machine in ("x86_64", "amd64") and not pinned.startswith("/usr/local/bin"):
+                self.assertEqual(digest, sha, pinned)
 
 
 if __name__ == "__main__":

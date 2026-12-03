@@ -183,6 +183,7 @@ class Layout:
         env.pop("PHASEKIT_PROJECT_DIR", None)
         env.pop("PHASEKIT_ENGINE_DIR", None)
         if self.pinned:
+            require_shfmt(env)
             self.seal()
             env["PHASEKIT_PROJECT_DIR"] = str(self.repo)
         return env
@@ -208,6 +209,28 @@ class Layout:
         self.unseal()
         if self.pinned:
             shutil.rmtree(self.engine, ignore_errors=True)
+
+
+NEEDS_SHFMT = ("needs shfmt (design 5.1): a pinned run's guard probe requires the shell parser "
+               "(mvdan/sh v3.15.0) under the loop — set PHASEKIT_SHFMT=<path> or put shfmt on PATH "
+               "(the runner image and CI install it)")
+
+
+def shfmt_available(env=None):
+    """The parser the command guard would use (phasekit_core.hooks.shfmt_path)."""
+    import sys
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from phasekit_core.hooks import shfmt_path
+    return shfmt_path(env) is not None
+
+
+def require_shfmt(env=None):
+    """Skip (not fail) a pinned loop run on a host without shfmt: the guard
+    probe refuses every pinned turn there, by design (5.1)."""
+    import unittest
+    if not shfmt_available(env):
+        raise unittest.SkipTest(NEEDS_SHFMT)
 
 
 def put_core(engine, replace=False):

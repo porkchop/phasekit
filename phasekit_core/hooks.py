@@ -1383,7 +1383,9 @@ def probe_main(plugin_root):
     a file; proves the plugin's wiring and that the command guard refuses
     (`git reset --hard`; under the loop also `git commit`) through the
     dispatcher a tool call takes, writes "<token> ok" and BLOCKS the prompt.
-    C1: the Stop wiring is retired; the hooks are this module (no jq)."""
+    C1: the Stop wiring is retired; the hooks are this module (no jq). C1
+    stage 3B (design 5.1): under the loop the probe also requires a usable
+    shfmt and that the guard ALLOWS a plain read (`git status`)."""
     _drain()
     probe = os.environ.get("PHASEKIT_GUARD_PROBE", "")
     if not probe:
@@ -1431,6 +1433,20 @@ def probe_main(plugin_root):
             return r.returncode
         except Exception:       # noqa: BLE001
             return -1
+    if os.environ.get("PHASEKIT_ARTIFACTS_DIR") and os.environ.get("PHASEKIT_ITER_MARKER"):
+        # NEW (C1 stage 3B, design 5.1): under the loop the guard REQUIRES the
+        # parser — without it every Bash call of the session would be refused
+        # (fail-closed), so the turn is refused at its start instead. The guard
+        # must also ALLOW a plain read: a guard that refuses everything passes
+        # the two refusals below and proves nothing.
+        if not shfmt_path(env):
+            return fail("no usable shell parser under the loop: shfmt (mvdan/sh v3.15.0) is not installed — "
+                        "PHASEKIT_SHFMT is unset or unusable and no shfmt is on PATH (the runner image ships "
+                        "/usr/local/bin/shfmt); without it every Bash call would be refused")
+        rc = refused("git status")
+        if rc != 0:
+            return fail("the command guard cannot judge commands under the loop: it refused the read "
+                        "'git status' (exit %s) — check shfmt (%s)" % (rc, shfmt_path(env)))
     rc = refused("git reset --hard HEAD")
     if rc != 2:
         return fail("the command guard did not refuse 'git reset --hard' (exit %s)" % rc)
