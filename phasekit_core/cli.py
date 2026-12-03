@@ -251,7 +251,7 @@ def phasekit_verify(args, invoker="model"):
             err("  " + ln)
         err("phasekit verify: tick each one built (phasekit roadmap done R<n> --iteration <label>), tick one decided against with --not-built \"<why>\", or name one left for a later iteration in your record's \"roadmap_open\": [{\"id\": \"R<n>\", \"reason\": \"…\"}]; then run it again. The gate was not run.")
         return 1
-    bad = refusals.rules_register_refusals()
+    bad = refusals.rules_register_refusals("verdict")
     if bad:
         err("phasekit verify: RED — the landing will refuse this verdict: the project rules register (docs/project/RULES.md) or a record's rules_touched has findings:")
         for ln in _first_lines(bad, 30):

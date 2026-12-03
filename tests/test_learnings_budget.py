@@ -51,29 +51,26 @@ _spec2 = importlib.util.spec_from_file_location(
 IF = importlib.util.module_from_spec(_spec2)
 _spec2.loader.exec_module(IF)
 
-# C1 stage 2: the loop is phasekit_core; the budget is its constant.
-# rotate_learnings is NOT yet ported (stage 3, docs/c1/STAGE2.md) — the
-# classes that run it are skipped with that reason until it is.
+# C1: the loop is phasekit_core; the budget is its constant, and the rotation
+# is refusals.rotate_learnings (its program phasekit_core/learnings.py, the
+# bash heredoc verbatim) — run through the bridge in a fresh process.
 import sys
 sys.path.insert(0, str(REPO_ROOT))
 from phasekit_core import refusals as _core_refusals  # noqa: E402
+from _core_bridge import call_core  # noqa: E402
 BUDGET = _core_refusals.LEARNINGS_BUDGET_BYTES
-STAGE3 = ("C1 stage 3: rotate_learnings (1886-2091) and the LEARNINGS start note are not yet ported to "
-          "phasekit_core (docs/c1/STAGE2.md \"Not yet ported\"); these tests run the rotation")
 BATCH = "## Moved from docs/LEARNINGS.md by the phasekit loop (oldest first)\n\n"
 BATCH_P = "## Moved from docs/LEARNINGS.md by the phasekit loop (lowest-ranked)\n\n"
 MARKER = "<!-- phasekit: learnings priority-ordered -->"
 
 
-def fn(name):
-    start = SRC.index("\n" + name + "() {\n") + 1
-    return SRC[start:SRC.index("\n}\n", start) + 3]
+def rotate_in(root):
+    """refusals.rotate_learnings with ROOT_DIR = root (the bash test ran the
+    extracted function with ROOT_DIR/ARTIFACTS_DIR set the same way)."""
+    root = str(root)
+    return call_core("refusals.rotate_learnings", cwd=root,
+                     state={"ENGINE_DIR": str(REPO_ROOT), "ARTIFACTS_DIR": os.path.join(root, "artifacts")})
 
-
-try:
-    ROTATE = "set -euo pipefail\nLEARNINGS_BUDGET_BYTES=%d\n" % BUDGET + fn("rotate_learnings") + "rotate_learnings\n"
-except ValueError:  # C1: no bash body to extract (stage 3)
-    ROTATE = None
 
 PREAMBLE = ("# Learnings — demo\n\nRules:\n\n- **One dated bullet per entry.** a rule bullet, not an entry\n"
             "\n---\n\n<!-- entries below, newest last -->\n\n")
@@ -99,7 +96,6 @@ def section(i, size=1000):
             % (i % 28 + 1, i, i, ("words %d " % i) * (size // 8)))
 
 
-@unittest.skip(STAGE3)
 class Rotation(unittest.TestCase):
     """The shipped function, run in a scratch tree — a chronological file (no marker).
 
@@ -142,8 +138,7 @@ class Rotation(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
 
     def rotate(self):
-        env = {**os.environ, "ROOT_DIR": str(self.root), "ARTIFACTS_DIR": str(self.root / "artifacts")}
-        r = subprocess.run(["bash", "-c", ROTATE], capture_output=True, text=True, env=env)
+        r = rotate_in(self.root)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stderr
 
@@ -495,7 +490,6 @@ class PriorityRotation(Rotation):
     PRIORITY = True
 
 
-@unittest.skip(STAGE3)
 class Marker(unittest.TestCase):
     """Which order a file is in: the marker counts only in the preamble, outside a fence."""
 
@@ -583,7 +577,6 @@ RANK_LESSON = ("awk '{print} /<!-- entries below/{print \"- 2026-10-14: **the ne
                "learned\"}' docs/LEARNINGS.md > docs/.l && mv docs/.l docs/LEARNINGS.md\n")
 
 
-@unittest.skip(STAGE3)
 class CloseOutOrdering(unittest.TestCase):
     """The whole loop, chronological; PriorityCloseOutOrdering reruns it on a marked file."""
 
@@ -730,7 +723,6 @@ class Wording(unittest.TestCase):
         self.assertNotIn("newest last", template)
 
 
-@unittest.skip(STAGE3)
 class NewProject(unittest.TestCase):
     """A project initialised with no LEARNINGS.md starts priority-ordered."""
 
@@ -749,13 +741,11 @@ class NewProject(unittest.TestCase):
         # and the rotation reads it as priority-ordered: pad it over budget
         (root / "artifacts").mkdir(exist_ok=True)
         (root / "docs" / "LEARNINGS.md").write_text(text + "\n" + "".join(bullet(i) for i in range(30)))
-        env = {**os.environ, "ROOT_DIR": str(root), "ARTIFACTS_DIR": str(root / "artifacts")}
-        out = subprocess.run(["bash", "-c", ROTATE], capture_output=True, text=True, env=env).stderr
+        out = rotate_in(root).stderr
         self.assertIn("lowest-ranked", out)
         self.assertIn("**entry 0**", (root / "docs" / "LEARNINGS.md").read_text())
 
 
-@unittest.skip(STAGE3)
 class StartNote(unittest.TestCase):
     """The loop-start size note names the order the rotation will use."""
 
@@ -778,17 +768,19 @@ class StartNote(unittest.TestCase):
         self.assertIn("It is priority-ordered: the loop moves its lowest-ranked (bottom) entries", err)
 
 
-@unittest.skip(STAGE3)
 class WrapUpLanding(unittest.TestCase):
     """review #3: a wrap-up that lands an approval-class record rotates like a landing."""
 
     def test_the_wrap_up_rotates_before_it_stages_an_unlanded_record(self):
-        body = fn("wrapup_commit")
-        self.assertIn("rotate_learnings", body)
-        self.assertLess(body.index("rotate_learnings"), body.index("\n  stage_all\n"))
-        guard = body[:body.index("rotate_learnings")]
-        self.assertIn('artifact_never_landed "$ARTIFACTS_DIR/phase-approval.json"', guard)
-        self.assertIn('artifact_never_landed "$ARTIFACTS_DIR/project-complete.json"', guard)
+        # C1: the same order, read from the ported wrapup_commit
+        import inspect
+        from phasekit_core import wrapup
+        body = inspect.getsource(wrapup.wrapup_commit)
+        self.assertIn("refusals.rotate_learnings()", body)
+        self.assertLess(body.index("refusals.rotate_learnings()"), body.index("commit.stage_all()"))
+        guard = body[:body.index("refusals.rotate_learnings()")]
+        self.assertIn('recover.artifact_never_landed(S.art("phase-approval.json"))', guard)
+        self.assertIn('recover.artifact_never_landed(S.art("project-complete.json"))', guard)
 
 
 if __name__ == "__main__":

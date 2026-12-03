@@ -188,7 +188,6 @@ class DeferralShape(unittest.TestCase):
         self.assertIn("slim-older-peaks-unheld", json.loads(pvf.read_text())["log_tail"])
         self.assertTrue((repo.repo / "artifacts" / "phase-approval.json").exists(), "kept on disk for the repair")
 
-    @unittest.skip("C1 stage 3: the wrap-up's `record_*_refusal … once` dedupe is not yet ported (C1-DEVIATION 4, docs/c1/STAGE2.md)")
     def test_the_wrap_up_spends_no_second_breaker_attempt_on_the_same_record(self):
         # review round 2, MAJOR 1: light mode (2 attempts) blocked with zero
         # repair turns — the boundary refused, the wrap-up refused the same
@@ -243,8 +242,8 @@ class DeferralShape(unittest.TestCase):
         self.assertIn("unstage_verdicts_after_refusal", inspect.getsource(core_commit._refuse))
         chain = inspect.getsource(core_refusals.landing_refusals)
         self.assertLess(chain.index("(deferral_shape_refusals, record_deferral_shape_refusal)"), chain.index("roadmap_open_refusals"))
-        self.assertIn("_record_once", inspect.getsource(core_refusals.record_deferral_shape_refusal))
-        self.assertIn("record_commit_refusal", inspect.getsource(core_refusals._record_once))
+        self.assertIn("_record(", inspect.getsource(core_refusals.record_deferral_shape_refusal))
+        self.assertIn("record_commit_refusal", inspect.getsource(core_refusals._record))
 
 
 class LedgerAdvisory(unittest.TestCase):

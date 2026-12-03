@@ -4066,6 +4066,7 @@ ALWAYS_INSTALLED_FILE_PATHS = (
     "phasekit_core/journal.py",
     "phasekit_core/jsonio.py",
     "phasekit_core/landing.py",
+    "phasekit_core/learnings.py",
     "phasekit_core/ledger.py",
     "phasekit_core/loop.py",
     "phasekit_core/plan.py",

@@ -242,27 +242,47 @@ def wrapup_commit():
     if drv:
         shape = refusals.deferral_shape_refusals()
         if shape:
-            refusals.record_deferral_shape_refusal(shape)  # C1-DEVIATION 4: the `once` dedupe is not ported
+            refusals.record_deferral_shape_refusal(shape, "once")
             err("Wrap-up: the verdicts stay out (deferral entries without an `item`); committing the rest as a checkpoint.")
             _keep_out_verdicts()
             drv = ""
             note = "; ALSO your verdict was kept out because deferral entries lack an `item` (%s) — give each an `item`, keep its key" % "".join(ln + " " for ln in shape.split("\n")[:3])
     if drv:
         road = refusals.roadmap_open_refusals()
+        if road:
+            refusals.record_roadmap_open_refusal(road, "once")
+            err("Wrap-up: the verdicts stay out (roadmap entries this iteration added are unresolved); committing the rest as a checkpoint.")
+            _keep_out_verdicts()
+            drv = ""
+            note = "; ALSO your verdict was kept out because docs/ROADMAP.md entries this iteration added are still unchecked (%s) — tick each built one (phasekit roadmap done), tick one decided against with --not-built, or name one left open in the record's roadmap_open" % "".join(ln.split(" ")[0] + " " for ln in road.split("\n")[:3])
     if drv:
         rules = refusals.rules_register_refusals()
+        if rules:
+            refusals.record_rules_register_refusal(rules, "once")
+            err("Wrap-up: the verdicts stay out (the project rules register or a record's rules_touched has findings); committing the rest as a checkpoint.")
+            _keep_out_verdicts()
+            drv = ""
+            note = "; ALSO your verdict was kept out because the project rules register (docs/project/RULES.md) or the record's rules_touched has findings (%s) — fix them (phasekit rules check)" % "".join(ln + " " for ln in rules.split("\n")[:2])
     if drv:
         wledger = refusals.acceptance_ledger_refusals()
+        if wledger:
+            refusals.record_acceptance_ledger_refusal(wledger, "once")
+            err("Wrap-up: the verdicts stay out (the acceptance ledger has findings); committing the rest as a checkpoint.")
+            _keep_out_verdicts()
+            drv = ""
+            note = "; ALSO your verdict was kept out because the acceptance ledger (docs/acceptance.json) has findings (%s) — fix them (phasekit spec check)" % "".join(ln + " " for ln in wledger.split("\n")[:2])
     if drv:
         wlint = refusals.maintenance_scope_refusals()
         if wlint:
-            refusals.record_maintenance_scope_refusal(wlint)
+            refusals.record_maintenance_scope_refusal(wlint, "once")
         else:
             wlint = refusals.verify_budget_refusals()
             if wlint:
-                refusals.record_verify_budget_refusal(wlint)
+                refusals.record_verify_budget_refusal(wlint, "once")
             else:
                 wlint = refusals.lint_refusals("staged")
+                if wlint:
+                    refusals.record_lint_refusal(wlint, "once")
         if wlint:
             err("Wrap-up: the verdicts stay out (the landing rules, the maintenance scope or the verify budget refuse them); committing the rest as a checkpoint.")
             git("reset", "-q", "--", S.art("phase-approval.json"), S.art("project-complete.json"), S.art("lint-baseline.json"))
@@ -284,7 +304,7 @@ def wrapup_commit():
             upd = S.art("phase-update.json")
         bound = refusals.phase_bound_refusals(upd)
         if bound:
-            refusals.record_phase_bound_refusal(bound)  # C1-DEVIATION 4: the `once` dedupe is not ported
+            refusals.record_phase_bound_refusal(bound, "once")
             h0 = git_out("rev-parse", "HEAD")
             rc, lines = commit.post_verify_commit_gates("wrapup")
             for ln in lines:
@@ -329,8 +349,14 @@ def wrapup_commit():
         write_session_handoff(False, "the post-verify commit gates refused the staged work (see the REFUSED line in the session log — e.g. remove a credential-shaped line from docs/LEARNINGS.md), then write your verdict (phase-update.json at least) — the loop commits the standing work")
         err("Wrap-up: post-verify gates refused the staged work — leaving it uncommitted (session-handoff.json records the state).")
         return
-    if shape:
+    if rules:
+        write_session_handoff(True, "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: the project rules register (docs/project/RULES.md) or the record's rules_touched has findings (artifacts/phase-verify-failed.json names them) — fix each one (`phasekit rules check` is the same check), re-write your record, and end your turn; the loop lands the verdict")
+    elif road:
+        write_session_handoff(True, "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: docs/ROADMAP.md entries this iteration added under ## Next are still unchecked (artifacts/phase-verify-failed.json names them) — tick each built one (phasekit roadmap done R<n> --iteration <label>), tick one decided against with --not-built \"<why>\", or name one left for a later iteration in the record's roadmap_open, and end your turn; the loop lands the verdict")
+    elif shape:
         write_session_handoff(True, "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: its deferral entries lack an `item` (artifacts/phase-verify-failed.json names them) — give each an `item`, keep its key, and end your turn; the loop lands the verdict")
+    elif wledger:
+        write_session_handoff(True, "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: the acceptance ledger (docs/acceptance.json) has findings (artifacts/phase-verify-failed.json names them) — fix each one (`phasekit spec check` is the same check), re-write your record, and end your turn; the loop lands the verdict")
     elif wlint:
         write_session_handoff(True, "standing work was committed at wrap-up as a checkpoint, but NOT your verdict: the landing rules, the maintenance scope or the verify budget refuse it (artifacts/phase-verify-failed.json names the lines and the fix; `phasekit lint check` is the same check) — fix it, re-write your record, and end your turn; the loop lands the verdict")
     elif S.STAGE_FAILED:
@@ -352,6 +378,7 @@ def wrapup_commit():
         import sys
         sys.stdout.write(r.stdout)
         sys.stdout.flush()
-    if not (S.STAGE_FAILED or shape or wlint):
+    # the bash's `_wshape` held the roadmap lines too (7397): both stand
+    if not (S.STAGE_FAILED or shape or road or rules or wledger or wlint):
         gate.clear_commit_refusal()
     branch.auto_push_if_enabled()

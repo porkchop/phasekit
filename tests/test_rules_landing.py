@@ -25,6 +25,7 @@ model (the boundary-state harness):
 Run from the repo root: python3 -m unittest tests.test_rules_landing
 """
 
+import sys
 import importlib.util
 import json
 import unittest
@@ -97,7 +98,6 @@ class RulesAtLanding(unittest.TestCase):
         return out
 
     # -- rules_touched ----------------------------------------------------
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_an_unknown_rules_touched_id_refuses_the_landing_and_names_it(self):
         repo = self._repo()
         head = repo.git("rev-parse", "HEAD")
@@ -111,14 +111,12 @@ class RulesAtLanding(unittest.TestCase):
                     "phasekit rules check"):
             self.assertIn(way, tail)
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_rules_touched_without_a_register_refuses(self):
         repo = self._repo(register=None)
         repo.scenario(approval(rules_touched=["RULE-1"]))
         rec, _ = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         self.assertIn("there is no docs/project/RULES.md", rec["log_tail"])
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_rules_touched_that_is_not_an_array_refuses(self):
         repo = self._repo()
         repo.scenario(approval(rules_touched="RULE-1"))
@@ -138,7 +136,6 @@ class RulesAtLanding(unittest.TestCase):
                 repo.scenario(approval(**extra))
                 self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_completion_record_is_judged_too(self):
         repo = self._repo()
         rec = {"done": True, "summary": "built it", "deferrals": [], "rules_touched": ["NOPE-1"]}
@@ -151,14 +148,12 @@ class RulesAtLanding(unittest.TestCase):
                       pvf["log_tail"])
 
     # -- the register itself ------------------------------------------------
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_register_naming_a_missing_test_refuses_an_ordinary_approval(self):
         repo = self._repo()
         repo.scenario("rm tests/board.test.ts\n" + approval())
         rec, _ = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         self.assertIn("RULE-1: test file `tests/board.test.ts` does not exist", rec["log_tail"])
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_malformed_entry_refuses(self):
         repo = self._repo()
         repo.scenario("printf '\\n## RULE-2 — Half written\\n- Incident: x\\n' "
@@ -166,7 +161,6 @@ class RulesAtLanding(unittest.TestCase):
         rec, _ = self._refused(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         self.assertIn("RULE-2: missing `- Implemented in:`, `- Test:`", rec["log_tail"])
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_the_repair_turn_that_fixes_it_and_re_writes_the_record_lands(self):
         repo = self._repo()
         repo.scenario('if [ "$CALL_N" = 1 ]; then rm tests/board.test.ts; fi\n'
@@ -191,14 +185,12 @@ class RulesAtLanding(unittest.TestCase):
         out = self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         self.assertNotIn("rules register", out)
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_missing_checker_warns_and_lands(self):
         repo = self._repo(tool=False)
         repo.scenario("rm tests/board.test.ts\n" + approval())
         out = self._landed(repo, repo.run(env={"MAX_ITERATIONS": "1"}))
         self.assertIn("WARN — rules register check skipped", out)
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_checker_that_cannot_complete_warns_and_lands(self):
         repo = self._repo()
         repo.scenario("printf '\\xff\\xfe not utf-8\\n' >> docs/project/RULES.md\n" + approval())
@@ -206,7 +198,6 @@ class RulesAtLanding(unittest.TestCase):
         self.assertIn("WARN — rules register check skipped: the rules checker exited 5", out)
 
     # -- the session's own check and the wrap-up -----------------------------
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_phasekit_verify_is_red_and_runs_no_gate(self):
         repo = self._repo()
         repo.write("artifacts/phase-approval.json", json.dumps(
@@ -220,7 +211,6 @@ class RulesAtLanding(unittest.TestCase):
         self.assertFalse((repo.repo / "artifacts" / "phase-verify-failed.json").exists(),
                          "the model's own check spends no breaker attempt")
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_phasekit_verify_judges_only_a_tree_that_carries_a_verdict(self):
         # a phase-update lands whatever the register says; verify agrees
         repo = self._repo()
@@ -228,7 +218,6 @@ class RulesAtLanding(unittest.TestCase):
         r = repo.run_verb("verify")
         self.assertNotIn("rules register", r.stdout + r.stderr)
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_a_wrap_up_keeps_the_verdict_out_and_spends_no_second_attempt(self):
         repo = self._repo()
         repo.scenario(approval(rules_touched=["RULE-9"]) + "touch artifacts/wrapup-requested\n")
@@ -247,19 +236,24 @@ class RulesAtLanding(unittest.TestCase):
         self.assertIn("project rules register", handoff)
         self.assertNotIn("deferral entries", handoff)
 
-    @unittest.skip("C1 stage 3: rules_register_refusals + record_rules_register_refusal (and the wrap-up's once dedupe) are not yet ported to phasekit_core (docs/c1/STAGE2.md)")
     def test_the_refusal_follows_the_roadmap_check_and_precedes_the_gate(self):
-        src = H.LOOP_SCRIPT.read_text()
-        body = src[src.index("\n_commit_from_artifact() {"):]
-        body = body[:body.index("\n}\n")]
-        i_check = body.index("rules_register_refusals")
-        self.assertLess(body.index("roadmap_open_refusals"), i_check)
-        self.assertLess(i_check, body.index("if ! run_verify_gate; then"))
-        seg = body[i_check:body.index("if ! run_verify_gate; then")]
-        self.assertIn("record_rules_register_refusal", seg)
-        self.assertIn("unstage_verdicts_after_refusal", seg)
-        helper = src[src.index("\nrecord_rules_register_refusal() {"):]
-        self.assertIn("record_commit_refusal", helper[:helper.index("\n}\n")])
+        # C1: the same order, read from the ported landing (commit.py) and
+        # the refusal chain (refusals.landing_refusals)
+        import inspect
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import commit as core_commit, refusals as core_refusals
+        body = inspect.getsource(core_commit._commit_from_artifact)
+        i_chain = body.index("refusals.landing_refusals()")
+        self.assertLess(i_chain, body.index("if not gate.run_verify_gate():"))
+        seg = body[i_chain:body.index("if not gate.run_verify_gate():")]
+        self.assertIn("record(bad)", seg)
+        self.assertIn("return _refuse()", seg)
+        self.assertIn("unstage_verdicts_after_refusal", inspect.getsource(core_commit._refuse))
+        chain = inspect.getsource(core_refusals.landing_refusals)
+        self.assertLess(chain.index("(roadmap_open_refusals, record_roadmap_open_refusal)"), chain.index("(rules_register_refusals, record_rules_register_refusal)"))
+        helper = inspect.getsource(core_refusals.record_rules_register_refusal)
+        self.assertIn("_record(", helper)
+        self.assertIn("gate.record_commit_refusal", inspect.getsource(core_refusals._record))
 
 
 if __name__ == "__main__":
