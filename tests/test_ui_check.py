@@ -23,6 +23,7 @@ import textwrap
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
+from _layout import copy_engine_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_CHECK = REPO_ROOT / "scripts" / "phasekit-ui-check.mjs"
@@ -174,14 +175,10 @@ class _Project:
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         if layout == "vendored":
             self.engine = self.root
-            for rel in ("scripts/run-until-done.sh", "scripts/phasekit-ui-check.mjs"):
-                (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(REPO_ROOT / rel, self.root / rel)
+            copy_engine_files(self.root, ("scripts/run-until-done.sh", "scripts/phasekit-ui-check.mjs"))
         else:
             self.engine = self.tmp / "engine"
-            for rel in self.ENGINE_FILES:
-                (self.engine / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(REPO_ROOT / rel, self.engine / rel)
+            copy_engine_files(self.engine, self.ENGINE_FILES)  # C1: carries phasekit_core with the shim
             for p in sorted(self.engine.rglob("*"), reverse=True):
                 p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
             self.engine.chmod(0o555)

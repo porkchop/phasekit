@@ -40,7 +40,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
-from _layout import PINNED
+from _layout import PINNED, copy_engine_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = REPO_ROOT / "scripts" / "phasekit.sh"
@@ -144,14 +144,9 @@ class Fixture(unittest.TestCase):
             (self.project / ".phasekit-version").write_text(PIN_TAG + "\n")
             (self.project / "scripts").mkdir()
             self.engine = self.store / PIN_TAG
-            for rel in ("scripts/run-until-done.sh", "contracts/interface.json",
-                        "bin/phasekit", "scripts/phasekit.sh"):
-                dest = self.engine / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(REPO_ROOT / rel, dest)
-            # C1: the shim's loop is the package beside scripts/ (as _layout.Layout.put copies it)
-            shutil.copytree(REPO_ROOT / "phasekit_core", self.engine / "phasekit_core",
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            # C1: copy_engine_files carries the package beside the loop's shim
+            copy_engine_files(self.engine, ("scripts/run-until-done.sh", "contracts/interface.json",
+                                            "bin/phasekit", "scripts/phasekit.sh"), copy=shutil.copy)
             (self.engine / ".engine-version").write_text(PIN_TAG + "\n")
         else:
             subprocess.run([sys.executable, str(ENRICH), str(self.project)],
