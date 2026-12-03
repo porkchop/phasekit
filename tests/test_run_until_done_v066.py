@@ -15,8 +15,11 @@ runs of the real bash loop against a stub run-phase.sh.
 """
 
 import os
+import shutil
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
 
 try:  # discover-style (CI: -s tests puts tests/ on sys.path)
@@ -37,44 +40,79 @@ VERIFY_BAD_FILE = (
 )
 
 
-class LoopV066StructuralTest(unittest.TestCase):
-    def setUp(self) -> None:
-        with open(LOOP_SCRIPT) as f:
-            self.text = f.read()
+def _core():
+    """C1 stage 3B: the ported loop's bridge (tests/_core_bridge.py)."""
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _core_bridge
+    return _core_bridge
 
-    def _fn(self, name: str) -> str:
-        return self.text.split(name + "() {", 1)[1].split("\n}", 1)[0]
+
+class LoopV066StructuralTest(unittest.TestCase):
+    # C1 stage 3B: the bash-text pins are re-judged on phasekit_core — the
+    # same single-source facts, read from the ported functions' source and,
+    # where a fact is a value, driven.
 
     def test_parses(self) -> None:
         r = subprocess.run(["bash", "-n", LOOP_SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_post_verify_gates_shared_by_both_commit_paths(self) -> None:
-        self.assertIn("post_verify_commit_gates() {", self.text)
-        self.assertIn("post_verify_commit_gates iteration", self._fn("_commit_from_artifact"))
-        self.assertIn("post_verify_commit_gates wrapup", self._fn("wrapup_commit"))
+        core = _core()
+        self.assertIn("def post_verify_commit_gates(", core.core_src("commit."))
+        self.assertIn('post_verify_commit_gates("iteration")', core.core_src("commit._commit_from_artifact"))
+        self.assertIn('commit.post_verify_commit_gates("wrapup")', core.core_src("wrapup.wrapup_commit"))
 
     def test_learnings_scan_single_source(self) -> None:
         # The credential regex must exist exactly once — a second copy is the
         # drift that produced the wrap-up bypass.
-        self.assertEqual(self.text.count("sk-ant-"), 1)
+        core = _core()
+        texts = core.core_texts()
+        self.assertEqual(sum(t.count("sk-ant-") for t in texts.values()), 1)
         # v0.18.2: the one list is CREDENTIAL_TOKEN_RE, shared by the scan and
         # redact_credentials (the capture of a refusal)
-        self.assertIn("sk-ant-", [ln for ln in self.text.splitlines() if ln.startswith("CREDENTIAL_TOKEN_RE=")][0])
-        self.assertIn("$CREDENTIAL_TOKEN_RE", self._fn("post_verify_commit_gates"))
-        self.assertIn("$CREDENTIAL_TOKEN_RE", self._fn("redact_credentials"))
+        self.assertIn("sk-ant-", [ln for ln in texts["gate.py"].splitlines()
+                                  if ln.startswith("CREDENTIAL_TOKEN_RE = ")][0])
+        self.assertIn("gate.CREDENTIAL_TOKEN_RE", core.core_src("commit.post_verify_commit_gates"))
+        self.assertIn("CREDENTIAL_TOKEN_RE", core.core_src("gate.redact_credentials"))
+        from phasekit_core import gate
+        self.assertNotIn(FAKE_KEY, gate.redact_credentials(f"error echoing {FAKE_KEY}"))
 
     def test_security_pair_single_source(self) -> None:
-        self.assertIn("staged_touches_security_pair() {", self.text)
-        pair_re = r"^\.claude/settings\.json$|^\.github/workflows/"
-        self.assertEqual(self.text.count(pair_re), 1)
-        self.assertIn("staged_touches_security_pair", self._fn("_commit_from_artifact"))
-        self.assertIn("staged_touches_security_pair", self._fn("wrapup_commit"))
+        core = _core()
+        self.assertIn("def staged_touches_security_pair(", core.core_src("commit."))
+        # The pair is tested in one place: no other code line names the
+        # workflows prefix as a match.
+        matchers = [ln for t in core.core_texts().values() for ln in t.splitlines()
+                    if 'startswith(".github/workflows/")' in ln]
+        self.assertEqual(len(matchers), 1, matchers)
+        self.assertIn("staged_touches_security_pair()", core.core_src("commit._commit_from_artifact"))
+        self.assertIn("commit.staged_touches_security_pair()", core.core_src("wrapup.wrapup_commit"))
+        # and it matches the pair (driven on a staged index)
+        root = tempfile.mkdtemp(prefix="pk-v066-pair-")
+        self.addCleanup(shutil.rmtree, root, True)
+
+        def git(*a: str) -> None:
+            subprocess.run(["git", "-C", root, *a], check=True, capture_output=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("commit", "-q", "--allow-empty", "-m", "initial")
+        cases = ((".claude/settings.json", 0), (".github/workflows/ci.yml", 0),
+                 ("src/settings.json", 1), ("docs/.github/workflows/x.md", 1))
+        for rel, want in cases:
+            os.makedirs(os.path.join(root, os.path.dirname(rel)), exist_ok=True)
+            Path(root, rel).write_text("x\n")
+            git("add", "-f", rel)
+            r = core.call_core("commit.staged_touches_security_pair", cwd=root)
+            self.assertEqual(r.returncode, want, rel + r.stderr)
+            git("rm", "-q", "--cached", rel)
 
     def test_heal_restaged_after_add_a(self) -> None:
         # A legacy tracked member must be re-untracked AFTER git add -A, not
         # trusted to survive it.
-        self.assertIn("git rm --cached", self._fn("unstage_transient_adds"))
+        self.assertIn('git("rm", "--cached"', _core().core_src("commit.unstage_transient_adds"))
 
 
 class LoopV066WrapupGatesTest(LoopHarness):

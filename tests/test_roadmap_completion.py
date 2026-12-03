@@ -29,6 +29,7 @@ model (the boundary-state harness):
 Run from the repo root: python3 -m unittest tests.test_roadmap_completion
 """
 
+import sys
 import importlib.util
 import json
 import unittest
@@ -169,7 +170,7 @@ class RoadmapAtCompletion(unittest.TestCase):
         r = repo.run(env={"MAX_ITERATIONS": "3"})
         out = self._out(r)
         self.assertEqual(r.returncode, 0, out)
-        self.assertIn("asking once for a verdict", out)
+        self.assertIn("re-asking once, in the same conversation, for the verdict", out)
         self.assertIn("project-complete.json", repo.git("ls-files", "artifacts"), out)
         self.assertIn("- [x] R175 Built", repo.git("show", "HEAD:docs/ROADMAP.md"))
 
@@ -329,17 +330,23 @@ class RoadmapAtCompletion(unittest.TestCase):
         # dropped at exit; the next session's completion is judged afresh.
 
     def test_the_refusal_precedes_the_gate_and_uses_the_repair_channel(self):
-        src = H.LOOP_SCRIPT.read_text()
-        body = src[src.index("\n_commit_from_artifact() {"):]
-        body = body[:body.index("\n}\n")]
-        i_check = body.index("roadmap_open_refusals")
-        self.assertLess(body.index("deferral_shape_refusals"), i_check)
-        self.assertLess(i_check, body.index("if ! run_verify_gate; then"))
-        seg = body[i_check:body.index("if ! run_verify_gate; then")]
-        self.assertIn("record_roadmap_open_refusal", seg)
-        self.assertIn("unstage_verdicts_after_refusal", seg)
-        helper = src[src.index("\nrecord_roadmap_open_refusal() {"):]
-        self.assertIn("record_commit_refusal", helper[:helper.index("\n}\n")])
+        # C1: the same order, read from the ported landing (commit.py) and
+        # the refusal chain (refusals.landing_refusals)
+        import inspect
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import commit as core_commit, refusals as core_refusals
+        body = inspect.getsource(core_commit._commit_from_artifact)
+        i_chain = body.index("refusals.landing_refusals()")
+        self.assertLess(i_chain, body.index("if not gate.run_verify_gate():"))
+        seg = body[i_chain:body.index("if not gate.run_verify_gate():")]
+        self.assertIn("record(bad)", seg)
+        self.assertIn("return _refuse()", seg)
+        self.assertIn("unstage_verdicts_after_refusal", inspect.getsource(core_commit._refuse))
+        chain = inspect.getsource(core_refusals.landing_refusals)
+        self.assertLess(chain.index("(deferral_shape_refusals, record_deferral_shape_refusal)"), chain.index("(roadmap_open_refusals, record_roadmap_open_refusal)"))
+        helper = inspect.getsource(core_refusals.record_roadmap_open_refusal)
+        self.assertIn("_record(", helper)
+        self.assertIn("gate.record_commit_refusal", inspect.getsource(core_refusals._record))
 
 
 if __name__ == "__main__":

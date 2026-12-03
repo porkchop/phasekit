@@ -62,8 +62,9 @@ class SyncFixture(unittest.TestCase):
 
 
 class AddsMissingRegistrations(SyncFixture):
-    def test_a_pre_stop_hook_project_gains_the_stop_registration(self):
-        """The exact shape of every fleet project before this release."""
+    def test_a_project_missing_a_shipped_hook_gains_its_registration(self):
+        """C1 stage 3: the example is the nudge's PostToolUse entry (the Stop
+        hook it used to be is retired, so the sync never adds a Stop entry)."""
         self.write_settings({
             "permissions": {"allow": ["Bash(ls *)"], "deny": ["Bash(rm -rf *)"]},
             "hooks": {
@@ -75,10 +76,11 @@ class AddsMissingRegistrations(SyncFixture):
             },
         })
         added = self.sync()
-        self.assertIn(("Stop", "./.claude/hooks/require-verdict.sh"), added)
-        stop = self.read_settings()["hooks"]["Stop"]
-        commands = [h["command"] for e in stop for h in e["hooks"]]
-        self.assertIn("./.claude/hooks/require-verdict.sh", commands)
+        self.assertIn(("PostToolUse", "./.claude/hooks/wrapup-nudge.sh"), added)
+        post = self.read_settings()["hooks"]["PostToolUse"]
+        commands = [h["command"] for e in post for h in e["hooks"]]
+        self.assertIn("./.claude/hooks/wrapup-nudge.sh", commands)
+        self.assertNotIn("Stop", self.read_settings()["hooks"])
 
     def test_matchers_are_carried_over_not_invented(self):
         # v0.29.0: the SessionStart (compact) registration is gone with the
@@ -95,7 +97,8 @@ class AddsMissingRegistrations(SyncFixture):
     def test_a_settings_file_with_no_hooks_key_at_all_is_handled(self):
         self.write_settings({"permissions": {"allow": [], "deny": []}})
         self.sync()
-        self.assertIn("Stop", self.read_settings()["hooks"])
+        self.assertIn("PostToolUse", self.read_settings()["hooks"])
+        self.assertNotIn("Stop", self.read_settings()["hooks"])
 
 
 class NeverTouchesWhatTheProjectOwns(SyncFixture):
@@ -144,16 +147,16 @@ class NeverTouchesWhatTheProjectOwns(SyncFixture):
     def test_a_customised_registration_of_our_hook_is_left_alone(self):
         """Registered with a different matcher/ordering still counts as
         registered — we check the (event, command) pair, not the shape."""
-        self.original["hooks"]["Stop"] = [{
+        self.original["hooks"]["PostToolUse"] = [{
             "matcher": "something-custom",
             "hooks": [{"type": "command",
-                       "command": "./.claude/hooks/require-verdict.sh"}],
+                       "command": "./.claude/hooks/wrapup-nudge.sh"}],
         }]
         self.write_settings(self.original)
         added = self.sync()
-        self.assertEqual([a for a in added if a[0] == "Stop"], [])
-        self.assertEqual(self.read_settings()["hooks"]["Stop"],
-                         self.original["hooks"]["Stop"])
+        self.assertEqual([a for a in added if a[0] == "PostToolUse"], [])
+        self.assertEqual(self.read_settings()["hooks"]["PostToolUse"],
+                         self.original["hooks"]["PostToolUse"])
 
 
 class FailsSafe(SyncFixture):
@@ -179,25 +182,27 @@ class EndToEndUpgrade(unittest.TestCase):
             subprocess.run([sys.executable, str(ENRICH), str(project)],
                            capture_output=True, text=True, check=True)
 
-            # Simulate a project provisioned before the Stop hook existed.
+            # Simulate a project provisioned before the nudge's PostToolUse
+            # entry existed (C1 stage 3: was the retired Stop hook).
             settings_path = project / ".claude" / "settings.json"
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
-            settings["hooks"].pop("Stop", None)
+            settings["hooks"].pop("PostToolUse", None)
             settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-            (project / ".claude" / "hooks" / "require-verdict.sh").unlink()
+            (project / ".claude" / "hooks" / "wrapup-nudge.sh").unlink()
 
             r = subprocess.run(
                 [sys.executable, str(ENRICH), "--upgrade", str(project), "--yes"],
                 capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-            self.assertTrue((project / ".claude" / "hooks" / "require-verdict.sh").is_file(),
+            self.assertTrue((project / ".claude" / "hooks" / "wrapup-nudge.sh").is_file(),
                             "hook file not installed")
             after = json.loads(settings_path.read_text(encoding="utf-8"))
-            commands = [h["command"] for e in after["hooks"].get("Stop", [])
+            commands = [h["command"] for e in after["hooks"].get("PostToolUse", [])
                         for h in e["hooks"]]
-            self.assertIn("./.claude/hooks/require-verdict.sh", commands,
+            self.assertIn("./.claude/hooks/wrapup-nudge.sh", commands,
                           "hook installed but never registered — it would never fire")
+            self.assertNotIn("Stop", after["hooks"])
 
 
 if __name__ == "__main__":

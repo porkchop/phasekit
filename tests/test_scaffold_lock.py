@@ -193,10 +193,27 @@ class TheLoopNeverStagesTheLock(unittest.TestCase):
         self.assertTrue(_in_head(repo.repo, LOCK), r.stdout + r.stderr)
 
     def test_every_commit_path_unstages_it_and_the_loop_excludes_it(self):
-        self.assertIn('".scaffold/manifest.json.lock"',
-                      H._extract_block(r"^ensure_transients_excluded\(\) \{", r"^\}"))
-        self.assertIn(".scaffold/manifest.json.lock",
-                      H._extract_block(r"^unstage_transient_adds\(\) \{", r"^\}"))
+        # C1 stage 3B: commit.ensure_transients_excluded and
+        # commit.unstage_transient_adds, driven on a scratch repo.
+        sys.path.insert(0, str(TESTS))
+        from _core_bridge import call_core, core_src
+        root, proj = _new_repo("pk-lock-core-")
+        self.addCleanup(shutil.rmtree, root, True)
+        (proj / "artifacts").mkdir()
+        _git(proj, "commit", "-q", "--allow-empty", "-m", "base")
+        r = call_core("commit.ensure_transients_excluded", cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        exclude = (proj / ".git" / "info" / "exclude").read_text().splitlines()
+        self.assertIn(LOCK, exclude)
+        (proj / ".scaffold").mkdir()
+        (proj / LOCK).write_text("")
+        _git(proj, "add", "-f", LOCK)
+        r = call_core("commit.unstage_transient_adds", cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(LOCK, _git(proj, "diff", "--cached", "--name-only").stdout.split())
+        # every commit path stages through it
+        self.assertIn("unstage_transient_adds()", core_src("commit.stage_landing_tree"))
+        self.assertIn("commit.unstage_transient_adds()", core_src("wrapup.wrapup_commit"))
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +234,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         self.assertTrue(_in_head(self.proj, LOCK))
 
     def age(self):
-        (self.proj / ".claude" / "hooks" / "require-verdict.sh").unlink()
+        (self.proj / ".claude" / "hooks" / "wrapup-nudge.sh").unlink()
         _git(self.proj, "add", "-A")
         _git(self.proj, "commit", "-qm", "aged")
 
@@ -239,7 +256,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         self.assertTrue(subject.startswith("chore(scaffold): phasekit upgrade "), subject)
         files = _git(self.proj, "show", "--name-status", "--format=", "HEAD").stdout.splitlines()
         self.assertIn(f"D\t{LOCK}", files)
-        self.assertIn("A\t.claude/hooks/require-verdict.sh", files)
+        self.assertIn("A\t.claude/hooks/wrapup-nudge.sh", files)
 
     def test_idempotent(self):
         self.age()
@@ -308,7 +325,7 @@ class TheUpgradeUntracksATrackedLock(unittest.TestCase):
         # F1: porcelain `git diff --cached --name-only` folded the project's
         # staged deletion of tools/rv.sh into a rename onto the hook the
         # upgrade re-adds, so the plain commit carried it.
-        hook = ".claude/hooks/require-verdict.sh"
+        hook = ".claude/hooks/wrapup-nudge.sh"
         (self.proj / "tools").mkdir()
         _git(self.proj, "mv", hook, "tools/rv.sh")
         _git(self.proj, "commit", "-qm", "move the hook")

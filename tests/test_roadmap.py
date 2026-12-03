@@ -735,41 +735,35 @@ LOOP_SURFACES = (
 ROADMAP_CALLS = re.compile(r"phasekit-roadmap|phasekit roadmap|ROADMAP\.md|roadmap (next|done|init)")
 
 
-def _function(text, name):
-    start = text.index(f"\n{name}() {{")
-    return text[start:text.index("\n}\n", start) + 3]
-
-
-def _loop_without_the_roadmap_check(text):
-    """The loop minus its one roadmap site: the check, its refusal record,
-    the three places that call it (the landing, `phasekit verify`, the
-    wrap-up), each a block that starts at its call, and the wrap-up's handoff
-    branch for it."""
-    for name in ("roadmap_open_refusals", "record_roadmap_open_refusal"):
-        text = text.replace(_function(text, name), "\n")
-    out, skip = [], 0
+def _core_without_the_roadmap_check(name, text):
+    """C1: a phasekit_core module minus the loop's one roadmap site — in
+    refusals.py the check and its refusal record; elsewhere each block that
+    starts at a call of the check (the line, then the `if` after it and its
+    body) and the wrap-up's handoff branch for it (`elif road:`)."""
+    sys.path.insert(0, str(REPO_ROOT))
+    import inspect
+    from phasekit_core import refusals as core_refusals
+    if name == "refusals.py":
+        for fn in (core_refusals.roadmap_open_refusals, core_refusals.record_roadmap_open_refusal):
+            text = text.replace(inspect.getsource(fn), "\n")
+    out, skip_indent, after_call = [], None, False
     for line in text.split("\n"):
-        if skip == 3:
-            # the wrap-up's handoff branch for it, up to the next `elif`
-            if line.strip().startswith("elif "):
-                skip = 0
-                out.append(line)
-            continue
-        if '[[ -n "$_wroad" ]]' in line:
-            skip = 3
-            continue
-        if "$(roadmap_open_refusals)" in line:
-            skip = 1
-            continue
-        if skip:
-            # the block after the call: `if [[ -n … ]]; then` … its `fi`
-            if skip == 1 and line.strip().startswith("if "):
-                skip = 2
+        ind = len(line) - len(line.lstrip())
+        if skip_indent is not None:
+            if not line.strip() or ind > skip_indent:
                 continue
-            if skip == 2:
-                if line.strip() == "fi":
-                    skip = 0
+            skip_indent = None
+        if after_call:
+            after_call = False
+            if line.strip().startswith("if "):
+                skip_indent = ind
                 continue
+        if "refusals.roadmap_open_refusals()" in line:
+            after_call = True
+            continue
+        if line.strip() == "elif road:":
+            skip_indent = ind
+            continue
         out.append(line)
     return "\n".join(out)
 
@@ -792,21 +786,30 @@ class NoUndueBurden(unittest.TestCase):
             if p.is_file():
                 checked += 1
                 text = p.read_text(encoding="utf-8")
-                if p.name == "run-until-done.sh":
-                    text = _loop_without_the_roadmap_check(text)
                 self.assertNotRegex(text, ROADMAP_CALLS, str(p))
         self.assertGreaterEqual(checked, len(LOOP_SURFACES), "a pinned surface went missing")
+        # C1: the loop is phasekit_core; the same rule over every module
+        mods = sorted((REPO_ROOT / "phasekit_core").glob("*.py"))
+        self.assertGreater(len(mods), 10)
+        for p in mods:
+            text = _core_without_the_roadmap_check(p.name, p.read_text(encoding="utf-8"))
+            self.assertNotRegex(text, ROADMAP_CALLS, str(p))
 
     def test_the_loop_reads_the_roadmap_only_when_it_exists(self):
         # v0.25.0 (queue row 2560): the completion check returns before it
         # names the reader when docs/ROADMAP.md is absent, and the reader is
         # invoked nowhere else (tests/test_roadmap_completion.py runs it).
-        text = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text(encoding="utf-8")
-        body = _function(text, "roadmap_open_refusals")
-        guard = body.index('[[ -f "$rm" ]] || return 0')
-        self.assertLess(body.index('rm="$ROOT_DIR/docs/ROADMAP.md"'), guard)
-        self.assertLess(guard, body.index('"$tool" added'))
-        self.assertEqual(text.count("phasekit-roadmap.py"), 1, "one reader site")
+        # C1: refusals.roadmap_open_refusals; the reader runs in process
+        sys.path.insert(0, str(REPO_ROOT))
+        import inspect
+        from phasekit_core import refusals as core_refusals
+        body = inspect.getsource(core_refusals.roadmap_open_refusals)
+        guard = body.index('if not os.path.isfile(os.path.join(S.ROOT_DIR, "docs/ROADMAP.md")):')
+        self.assertLess(guard, body.index('_tool_path("phasekit-roadmap.py")'))
+        self.assertLess(guard, body.index('run_tool(tool, ["added"'))
+        sites = sum(p.read_text(encoding="utf-8").count('_tool_path("phasekit-roadmap.py")')
+                    for p in (REPO_ROOT / "phasekit_core").glob("*.py"))
+        self.assertEqual(sites, 1, "one reader site")
 
     def test_no_profile_installs_a_roadmap(self):
         m = _enrich_module()

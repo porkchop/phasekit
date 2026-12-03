@@ -74,16 +74,22 @@ class TheLoopCleansItsTemporaries(unittest.TestCase):
         self.assertEqual(_left(tmp), [])
 
     def test_one_exit_trap_and_it_removes_the_private_directory(self):
-        src = LOOP.read_text()
-        self.assertEqual(len(re.findall(r"^\s*trap .*\bEXIT\b", src, re.M)), 1, "one EXIT trap per shell")
-        body = src.split("run_until_done_exit_trap() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("PK_LOOP_TMP", body)
-        # created after the trap is registered, before any top-level code runs
-        trap_at = src.index("trap run_until_done_exit_trap EXIT")
-        made_at = src.index('PK_LOOP_TMP="$(command mktemp -d')
-        first_top_level_mktemp = src.index('LIGHT_PROMPT_FILE="$(mktemp)"')
-        self.assertLess(trap_at, made_at)
-        self.assertLess(made_at, first_top_level_mktemp)
+        # C1 stage 2: judged on phasekit_core — ONE exit path (main's
+        # `finally: exit_trap()`), the private directory made inside it, and
+        # removed by it, before any prompt temp file is composed.
+        import inspect
+        import sys
+        sys.path.insert(0, str(LOOP.parent.parent))
+        from phasekit_core import loop as core_loop
+        main = inspect.getsource(core_loop.main)
+        self.assertEqual(main.count("exit_trap()"), 1, "one exit path")
+        self.assertIn("PK_LOOP_TMP", inspect.getsource(core_loop.exit_trap))
+        self.assertIn("shutil.rmtree(S.PK_LOOP_TMP", inspect.getsource(core_loop.exit_trap))
+        try_at = main.index("try:")
+        made_at = main.index("_setup_loop_tmp(first)")
+        self.assertLess(try_at, made_at)
+        self.assertIn("tempfile.mkdtemp(prefix=\"phasekit-loop.\")", inspect.getsource(core_loop._setup_loop_tmp))
+        self.assertLess(made_at, main.index("_body(first, argv[1:])"))
 
 
 class TheSuiteCleansItsTemporaries(unittest.TestCase):

@@ -31,10 +31,8 @@ import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_
 from _layout import engine_dir_for
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LOOP = REPO_ROOT / "scripts" / "run-until-done.sh"
 CONTAINER = REPO_ROOT / "scripts" / "container-setup.sh"
 MANIFEST = REPO_ROOT / "contracts" / "interface.json"
-SRC = LOOP.read_text()
 FACTS = json.loads(MANIFEST.read_text())["facts"]
 
 import importlib.util  # noqa: E402
@@ -45,14 +43,162 @@ H = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(H)
 
 
-def fn(name):
-    """A loop function's full definition (phasekit reading its OWN loop)."""
-    start = SRC.index("\n" + name + "() {\n") + 1
-    return SRC[start:SRC.index("\n}\n", start) + 3]
+# C1 (the core rewrite): the loop is the Python package phasekit_core/ (the
+# shim scripts/run-until-done.sh exec's it). Where this suite read or ran bash
+# extracted from the loop, it now drives the PORTED function in a scratch repo
+# (tests/_core_bridge.py call_core, or the small driver below) or, where only
+# structure can say it, reads the ported source through `ast` (phasekit
+# reading its OWN loop; every ported function's docstring names the bash
+# function it replaces).
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import (branch as core_branch, commit as core_commit, gate as core_gate,  # noqa: E402
+                           journal as core_journal, landing as core_landing, loop as core_loop,
+                           watchdog as core_watchdog, wrapup as core_wrapup)
+from phasekit_core.ctx import TRANSIENT_SIGNALS, VERDICT_ARTIFACTS  # noqa: E402
+from _core_bridge import call_core  # noqa: E402
+
+PACKAGE = REPO_ROOT / "phasekit_core"
 
 
-def top_assignments(*names):
-    return "\n".join(ln for ln in SRC.splitlines() if any(ln.startswith(n + "=") for n in names))
+def core_src(qualname):
+    """A ported function's source ("module.fn")."""
+    import importlib
+    import inspect
+    mod, _, name = qualname.rpartition(".")
+    return inspect.getsource(getattr(importlib.import_module("phasekit_core." + mod), name))
+
+
+def core_fn_ast(qualname):
+    import ast
+    import textwrap
+    return ast.parse(textwrap.dedent(core_src(qualname))).body[0]
+
+
+def call_name(node):
+    """`f(...)` / `mod.f(...)` -> "f" (None for anything else)."""
+    import ast
+    f = node.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+
+GIT_FUNCS = {"git", "git_ok", "git_out", "git_out_rc"}
+WRITE_SUBS = {"commit", "commit-tree", "merge", "cherry-pick", "revert", "am", "rebase", "pull"}
+
+
+def git_subcommand(node, consts=None, vararg=None, funcs=GIT_FUNCS):
+    """The git subcommand a call runs — a git primitive (ctx.git and friends,
+    or a wrapper found by package_git_funcs) or a subprocess argv list
+    starting with git — as (verb, [the literal args after it]); None when the
+    call runs no git. Options before the verb (-c v, -C dir, --flags) are
+    skipped; `*name` expands a local literal list (consts); "pass" when the
+    verb comes from the enclosing function's own *args (a wrapper); "?" for a
+    non-literal where the verb stands (never a silent pass)."""
+    import ast
+    name = call_name(node)
+    args = None
+    if name in funcs:
+        args = list(node.args)
+    elif name in ("run", "Popen", "check_call", "check_output") and node.args \
+            and isinstance(node.args[0], (ast.List, ast.Tuple)):
+        elts = node.args[0].elts
+        lits = [e.value if isinstance(e, ast.Constant) else None for e in elts]
+        if "git" not in lits:
+            return None
+        args = list(elts[lits.index("git") + 1:])
+    if args is None:
+        return None
+    flat = []
+    for a in args:
+        if isinstance(a, ast.Starred) and isinstance(a.value, ast.Name):
+            if a.value.id == vararg:
+                flat.append("pass")
+                continue
+            if consts and a.value.id in consts:
+                flat.extend(consts[a.value.id])
+                continue
+        flat.append(a.value if isinstance(a, ast.Constant) and isinstance(a.value, str) else None)
+    i = 0
+    while i < len(flat):
+        a = flat[i]
+        if a == "pass":
+            return "pass"
+        if a is None:
+            return "?"
+        if a in ("-c", "-C"):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a, [x for x in flat[i + 1:] if isinstance(x, str)]
+    return "?"
+
+
+def _local_lists(fn):
+    """name -> [str] for `name = [literal, ...]` assignments in a function."""
+    import ast
+    out = {}
+    for st in ast.walk(fn):
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) \
+                and isinstance(st.value, (ast.List, ast.Tuple)) \
+                and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in st.value.elts):
+            out[st.targets[0].id] = [e.value for e in st.value.elts]
+    return out
+
+
+def _package_functions():
+    """[(path, top-level def)] of the LOOP's modules. hooks.py is the command
+    guard / nudge (a hook process, never the loop) and runs only read-only git
+    queries through its own helper; it is not a commit surface."""
+    import ast
+    for path in sorted(PACKAGE.glob("*.py")):
+        if path.name in ("hooks.py", "runner.py"):
+            continue   # runner.py: the installer's runner harness (C1 stage 3B), not the loop
+        for top in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield path, top
+
+
+def package_git_funcs():
+    """GIT_FUNCS plus every wrapper that passes its own *args to git (e.g.
+    gate._gate_git), to a fixpoint."""
+    import ast
+    funcs = set(GIT_FUNCS)
+    while True:
+        more = set()
+        for _, top in _package_functions():
+            vararg = top.args.vararg.arg if top.args.vararg else None
+            for node in ast.walk(top):
+                if isinstance(node, ast.Call) and git_subcommand(node, _local_lists(top), vararg, funcs) == "pass":
+                    more.add(top.name)
+        if more <= funcs:
+            return funcs
+        funcs |= more
+
+
+def commit_makers():
+    """{"module.fn": [lineno of each history-writing git call]} over the
+    package (the bash test's regex over every loop function, now over the AST)."""
+    import ast
+    funcs = package_git_funcs()
+    makers = {}
+    for path, top in _package_functions():
+        consts = _local_lists(top)
+        vararg = top.args.vararg.arg if top.args.vararg else None
+        for node in ast.walk(top):
+            if not isinstance(node, ast.Call):
+                continue
+            sub = git_subcommand(node, consts, vararg, funcs)
+            if sub in (None, "pass"):
+                continue
+            assert sub != "?", f"{path.name}:{node.lineno}: a git call whose subcommand is not a literal"
+            verb, rest = sub
+            if verb not in WRITE_SUBS:
+                continue
+            if verb == "commit" and "--dry-run" in rest or verb == "merge" and "--abort" in rest:
+                continue
+            makers.setdefault(f"{path.stem}.{top.name}", []).append(node.lineno)
+    return makers
 
 
 def synthesize(pattern):
@@ -86,11 +232,24 @@ def synthesize(pattern):
     return "".join(out)
 
 
-
 def _is_session(argv):
     """The session's `docker run`, not v0.18.7's memory-preparing one before it
     (the session is the run that mounts the project at /workspace)."""
     return any(a.endswith(":/workspace") for a in argv)
+
+
+GATES_DRIVER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from phasekit_core import commit
+from phasekit_core.ctx import S
+S.ROOT_DIR, S.ARTIFACTS_DIR, S.ENGINE_DIR, S.ITERATION_MODE = sys.argv[2:6]
+rc, lines = commit.post_verify_commit_gates(sys.argv[6])
+for ln in lines:
+    sys.stderr.write(ln + "\\n")
+sys.exit(rc)
+"""
+
 
 class _Gates(unittest.TestCase):
     """post_verify_commit_gates, the real function, in a scratch repository."""
@@ -113,12 +272,12 @@ class _Gates(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "add", "--", rel], check=True)
 
     def gates(self, context="iteration", mode="standard"):
-        script = (top_assignments("CREDENTIAL_TOKEN_RE", "PRIVATE_KEY_RE") + "\n"
-                  + fn("post_verify_commit_gates")
-                  + f'ENGINE_DIR="{engine_dir_for(self.repo)}"; ROOT_DIR="{self.repo}"; ARTIFACTS_DIR="{self.repo}/artifacts"; '
-                  f'ITERATION_MODE="{mode}"\ncd "$ROOT_DIR"\npost_verify_commit_gates {context}\n')
-        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + script], capture_output=True,
-                              text=True, timeout=60)
+        """commit.post_verify_commit_gates in a fresh process, the repo as cwd:
+        its lines on stderr (where the commit surfaces print them), its rc as
+        the exit status."""
+        return subprocess.run([sys.executable, "-B", "-c", GATES_DRIVER, str(REPO_ROOT), str(self.repo),
+                               str(self.repo / "artifacts"), str(engine_dir_for(self.repo)), mode, context],
+                              cwd=str(self.repo), capture_output=True, text=True, timeout=60)
 
 
 class LearningsCredentialScan(_Gates):
@@ -127,10 +286,11 @@ class LearningsCredentialScan(_Gates):
     def test_the_declared_ere_is_the_patterns_joined_and_the_loops_own(self):
         self.assertEqual(self.F["ere"], "|".join(self.F["patterns"]))
         self.assertEqual(self.F["patterns"], self.F["token_patterns"] + [self.F["private_key_pattern"]])
-        r = subprocess.run(["bash", "-c", top_assignments("CREDENTIAL_TOKEN_RE", "PRIVATE_KEY_RE")
-                            + '\nprintf %s "$CREDENTIAL_TOKEN_RE|$PRIVATE_KEY_RE"'],
-                           capture_output=True, text=True)
-        self.assertEqual(r.stdout, self.F["ere"])
+        # the loop's own constants (gate.py), the ones the gate scans with
+        self.assertEqual(core_gate.CREDENTIAL_TOKEN_RE + "|" + core_gate.PRIVATE_KEY_RE, self.F["ere"])
+        self.assertEqual(core_gate.CREDENTIAL_TOKEN_RE, "|".join(self.F["token_patterns"]))
+        self.assertIn("gate.CREDENTIAL_TOKEN_RE + \"|\" + gate.PRIVATE_KEY_RE",
+                      core_src("commit.post_verify_commit_gates"))
 
     def test_every_declared_pattern_refuses_a_staged_learnings_file(self):
         for pat in self.F["patterns"]:
@@ -207,55 +367,108 @@ class SpecChange(_Gates):
 
 class CommitSurfaces(unittest.TestCase):
     F = FACTS["commit_surfaces"]
-    # where each declared surface lives TODAY — phasekit's own knowledge, never published
-    WHERE = {"phase": "_commit_from_artifact", "wrapup": "wrapup_commit",
-             "kept_out_claim": "land_kept_out_claim", "wip": "deadline_lastresort_commit",
-             "heal": "heal_tracked_transients", "squash": "squash_to_target",
-             "reentry_merge": "ensure_work_branch", "merge_back": "merge_back_from_target"}
+    # where each declared surface lives TODAY — phasekit's own knowledge, never
+    # published (C1: the ported functions; each docstring names its bash twin)
+    WHERE = {"phase": "commit._commit_from_artifact", "wrapup": "wrapup.wrapup_commit",
+             "kept_out_claim": "landing.land_kept_out_claim", "wip": "wrapup.deadline_lastresort_commit",
+             "heal": "commit.heal_tracked_transients", "squash": "branch.squash_to_target",
+             "reentry_merge": "branch.ensure_work_branch", "merge_back": "branch.merge_back_from_target"}
     CALLS = {"verify": "run_verify_gate", "security_pair": "staged_touches_security_pair",
              "post_verify": "post_verify_commit_gates"}
 
     def test_every_commit_the_loop_makes_is_a_declared_surface(self):
         self.assertEqual({s["id"] for s in self.F["surfaces"]}, set(self.WHERE))
-        makers = set()
-        for m in re.finditer(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{\n(.*?)^\}$", SRC, re.S | re.M):
-            code = "\n".join(ln for ln in m.group(2).splitlines() if not ln.lstrip().startswith("#"))
-            if re.search(r"(^|[\s;(!])git (-[cC] \S+ )*(commit(-tree)?\b(?! --dry-run)|merge\b(?! --abort)"
-                         r"(?!-)|cherry-pick|revert|am\b|rebase|pull\b)", code, re.M):
-                makers.add(m.group(1))
-        self.assertEqual(makers, set(self.WHERE.values()),
+        self.assertEqual(set(commit_makers()), set(self.WHERE.values()),
                          "a new commit path must be declared in facts.commit_surfaces")
 
+    def test_the_commit_sweep_sees_every_spelling(self):
+        """Non-vacuity: the AST sweep finds a commit however the package spells
+        the git call, and a non-literal subcommand is never a silent pass."""
+        import ast
+        for code, verb in (('git("commit", "-m", m)', "commit"), ('git_ok("-c", "a=b", "merge", "x")', "merge"),
+                           ('git_out("commit-tree", t)', "commit-tree"),
+                           ('subprocess.run(["timeout", "5", "git", "-C", d, "rebase", "x"])', "rebase"),
+                           ('git("merge", "--abort")', "merge"), ('git("status")', "status")):
+            with self.subTest(code=code):
+                self.assertEqual(git_subcommand(ast.parse(code).body[0].value)[0], verb)
+        self.assertEqual(git_subcommand(ast.parse("git(sub, x)").body[0].value), "?")
+        fn = ast.parse('def f():\n    g = ["-c", "x=y"]\n    git_out(*g, "merge", "t")\n').body[0]
+        self.assertEqual(git_subcommand(fn.body[1].value, _local_lists(fn))[0], "merge")
+        self.assertIn("_gate_git", package_git_funcs(), "a wrapper passing its *args to git is a git call")
+
     def test_each_surface_runs_exactly_its_declared_gates(self):
+        import ast
+        makers = commit_makers()
+
+        funcs = package_git_funcs()
+
+        def own_commit(c, consts=None):
+            sub = git_subcommand(c, consts, None, funcs)
+            return (isinstance(sub, tuple) and sub[0] in WRITE_SUBS
+                    and not (sub[0] == "merge" and "--abort" in sub[1]))
         for s in self.F["surfaces"]:
-            body = "\n".join(ln for ln in fn(self.WHERE[s["id"]]).splitlines()
-                             if not ln.lstrip().startswith("#"))
+            where = self.WHERE[s["id"]]
+            node = core_fn_ast(where)
+            calls = [c for c in ast.walk(node) if isinstance(c, ast.Call)]
+            self.assertIn(where, makers, where)
+            commit_at = min(c.lineno for c in calls if own_commit(c, _local_lists(node)))
             for gate, call in self.CALLS.items():
                 with self.subTest(surface=s["id"], gate=gate):
-                    self.assertEqual(call in body, gate in s["gates"], body[:200])
-                    self.assertNotRegex(body, call + r"[^\n]*\|\|\s*true", "a gate whose verdict is ignored")
-            commit_at = min((m.start() for m in re.finditer(r"(?:^\s*|\$\(|!\s|if\s)git (-[cC] \S+ )*(-q )?(commit(-tree)?|merge)(?![-\w])(?! --abort)",
-                                                  body, re.M)),
-                            default=len(body))
-            for gate in s["gates"]:
-                self.assertLess(body.index(self.CALLS[gate]), commit_at, f"{s['id']}: {gate} runs before the commit")
+                    sites = [c for c in calls if call_name(c) == call]
+                    self.assertEqual(bool(sites), gate in s["gates"], where)
+                    ignored = [st for st in ast.walk(node) if isinstance(st, ast.Expr)
+                               and isinstance(st.value, ast.Call) and call_name(st.value) == call]
+                    self.assertEqual(ignored, [], "a gate whose verdict is ignored")
+                    if sites:
+                        self.assertLess(min(c.lineno for c in sites), commit_at,
+                                        f"{s['id']}: {gate} runs before the commit")
             if "post_verify" in s["gates"]:
-                self.assertRegex(body, r"post_verify_commit_gates " + s["post_verify_context"] + r"\b")
-            self.assertEqual("--no-verify" in body, s["id"] == "wip", s["id"])
+                ctxs = {c.args[0].value for c in calls if call_name(c) == self.CALLS["post_verify"]}
+                self.assertEqual(ctxs, {s["post_verify_context"]}, s["id"])
+            no_verify = any(isinstance(n, ast.Constant) and n.value == "--no-verify" for n in ast.walk(node))
+            self.assertEqual(no_verify, s["id"] == "wip", s["id"])
 
     def test_the_post_verify_members(self):
-        body = fn("post_verify_commit_gates")
-        for member, marker in (("scope_warning", "scope-warning.json"), ("spec_change", "spec-change.json"),
-                               ("learnings_credential_scan", "$CREDENTIAL_TOKEN_RE|$PRIVATE_KEY_RE")):
+        import ast
+        body = core_src("commit.post_verify_commit_gates")
+        for member, marker in (("scope_warning", 'S.art("scope-warning.json")'),
+                               ("spec_change", 'S.art("spec-change.json")'),
+                               ("learnings_credential_scan", 'gate.CREDENTIAL_TOKEN_RE + "|" + gate.PRIVATE_KEY_RE')):
             self.assertIn(member, self.F["post_verify"]["members"])
             self.assertIn(marker, body)
-        self.assertEqual(set(re.findall(r"return (\d)", body)), set(self.F["post_verify"]["returns"]))
+        rcs = {str(r.value.elts[0].value) for r in ast.walk(core_fn_ast("commit.post_verify_commit_gates"))
+               if isinstance(r, ast.Return) and isinstance(r.value, ast.Tuple)}
+        self.assertEqual(rcs, set(self.F["post_verify"]["returns"]))
 
     def test_the_wip_commit_never_carries_what_the_gates_refuse(self):
-        body = fn("deadline_lastresort_commit")
-        for p in ('"$ROOT_DIR/docs/LEARNINGS"*.md', '"$ROOT_DIR/.claude/settings.json"',
-                  '"$ROOT_DIR/.github/workflows"'):
-            self.assertIn(p, body)
+        """Behaviour: the watchdog's last-resort commit, in a scratch repo
+        whose tree changes LEARNINGS files, .claude/settings.json and a
+        workflow beside ordinary work — the wip carries the work only."""
+        tmp = Path(tempfile.mkdtemp(prefix="pk-ds-wip-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = lambda *a: subprocess.run(["git", "-C", str(tmp), *a], check=True, capture_output=True,  # noqa: E731
+                                        text=True).stdout
+        run("init", "-q"); run("config", "user.email", "t@t"); run("config", "user.name", "t")
+        refused = ("docs/LEARNINGS.md", "docs/LEARNINGS-archive.md", ".claude/settings.json",
+                   ".github/workflows/ci.yml")
+        for rel in refused + ("src.txt",):
+            (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / rel).write_text("base\n")
+        (tmp / "artifacts").mkdir()
+        run("add", "-A"); run("commit", "-qm", "base")
+        for rel in refused + ("src.txt",):
+            (tmp / rel).write_text("changed\n")
+        r = call_core("wrapup.deadline_lastresort_commit", "kill", cwd=tmp,
+                      state={"ENGINE_DIR": str(engine_dir_for(tmp)),
+                             "WRAPUP_SENTINEL": str(tmp / "artifacts" / "wrapup-requested")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("deadline watchdog: last-resort commit landed", r.stderr)
+        self.assertTrue(run("log", "-1", "--format=%s").startswith("wip: last-resort deadline commit"))
+        carried = set(run("show", "--name-only", "--format=", "HEAD").split())
+        self.assertIn("src.txt", carried)
+        for rel in refused:
+            self.assertNotIn(rel, carried, rel)
+            self.assertEqual((tmp / rel).read_text(), "changed\n", "left on disk, uncommitted")
 
 
 class CompletionRecord(unittest.TestCase):
@@ -274,10 +487,15 @@ class CompletionRecord(unittest.TestCase):
         run("add", "-A"); run("commit", "-qm", "base")
         if on_disk is not None:
             pc.write_text(on_disk)
-        script = (fn("artifact_never_landed") + fn("retire_completion_record")
-                  + f"completion_in_flight() {{ return {0 if in_flight else 1}; }}\n"
-                  + f'ARTIFACTS_DIR="{tmp}/artifacts"; cd "{tmp}"\nretire_completion_record\n')
-        r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + script], capture_output=True, text=True)
+        # landing.retire_completion_record, the real function (and the real
+        # recover.artifact_never_landed), around a stubbed completion_in_flight
+        driver = ("import sys\nsys.path.insert(0, sys.argv[1])\n"
+                  "from phasekit_core import landing, recover\nfrom phasekit_core.ctx import S\n"
+                  "S.ROOT_DIR, S.ARTIFACTS_DIR = sys.argv[2], sys.argv[2] + '/artifacts'\n"
+                  "recover.completion_in_flight = lambda: sys.argv[3] == '1'\n"
+                  "landing.retire_completion_record()\n")
+        r = subprocess.run([sys.executable, "-B", "-c", driver, str(REPO_ROOT), str(tmp), "1" if in_flight else "0"],
+                           cwd=str(tmp), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return pc
 
@@ -289,11 +507,17 @@ class CompletionRecord(unittest.TestCase):
         self.assertEqual(kept.read_text(), '{"summary": "committed"}\n', "restored, never deleted")
 
     def test_the_loop_retires_it_at_every_iteration_start_and_drops_a_stale_carry(self):
-        self.assertIn("retire_completion_record", fn("cleanup_artifacts"))
-        self.assertIn("  cleanup_artifacts\n  boundary_begin", SRC)
-        self.assertIn("retire_completion_record", fn("drop_unclaimed_carried_record"))
-        self.assertIn("\ndrop_unclaimed_carried_record || true\n", SRC, "loop start")
-        self.assertIn("drop_unclaimed_carried_record", fn("run_until_done_exit_trap"), "session exit")
+        self.assertIn("recover.completion_in_flight()", core_src("landing.retire_completion_record"),
+                      "the stub above stands where the real function calls it")
+        self.assertIn("landing.retire_completion_record()", core_src("loop.cleanup_artifacts"))
+        body = core_src("loop._body")
+        self.assertRegex(body, r"\n\s+cleanup_artifacts\(\)\n\s+journal\.boundary_begin\(iteration\)\n",
+                         "every iteration starts with the cleanup, then the new boundary")
+        self.assertIn("retire_completion_record()", core_src("landing.drop_unclaimed_carried_record"))
+        start = body.index("landing.drop_unclaimed_carried_record()")
+        self.assertLess(start, body.index("while iteration <= S.MAX_ITERATIONS:"), "loop start")
+        self.assertIn("landing.drop_unclaimed_carried_record()", core_src("loop.exit_trap"), "session exit")
+        self.assertIn("exit_trap()", core_src("loop.main"), "the exit trap runs at every exit")
 
 
 class _LoopRun(unittest.TestCase):
@@ -316,60 +540,155 @@ class RecoveryOnlyRun(_LoopRun):
 class LearningsSizeAdvisory(_LoopRun):
     def test_the_threshold_is_whole_kib_at_or_over(self):
         F = FACTS["learnings_size_advisory"]
-        for size, noted in ((F["default_kb"] * 1024, True), (F["default_kb"] * 1024 - 1, False)):
-            with self.subTest(size=size):
-                repo = self.repo()
-                repo.write("docs/LEARNINGS.md", "x" * size)
-                repo.git("add", "-A"); repo.git("commit", "-qm", "l")
-                r = repo.run(env={"MAX_ITERATIONS": "0"})
-                self.assertEqual("advisory threshold" in r.stderr, noted, r.stderr[-400:])
-        self.assertIn(f'"${{{F["env"]}:-{F["default_kb"]}}}"', SRC)
+        # the default, then the declared env overriding it (1 KiB)
+        for env, kb in (({}, F["default_kb"]), ({F["env"]: "1"}, 1)):
+            for size, noted in ((kb * 1024, True), (kb * 1024 - 1, False)):
+                with self.subTest(env=env, size=size):
+                    repo = self.repo()
+                    repo.write("docs/LEARNINGS.md", "x" * size)
+                    repo.git("add", "-A"); repo.git("commit", "-qm", "l")
+                    r = repo.run(env={"MAX_ITERATIONS": "0", **env})
+                    self.assertEqual(f"advisory threshold {kb} KB" in r.stderr, noted, r.stderr[-400:])
 
 
 class BoundarySteps(unittest.TestCase):
     def test_the_step_names_in_order(self):
-        r = subprocess.run(["bash", "-c", top_assignments("BOUNDARY_STEP_NAMES")
-                            + '\nprintf "%s\\n" "${BOUNDARY_STEP_NAMES[@]}"'], capture_output=True, text=True)
-        self.assertEqual(r.stdout.split(), FACTS["boundary_steps"]["names"])
+        self.assertEqual(list(core_journal.BOUNDARY_STEP_NAMES), FACTS["boundary_steps"]["names"])
+        self.assertEqual(core_journal.BOUNDARY_STEP_NAMES[core_journal.BOUNDARY_STEP_RESTED], "rested")
 
 
 class HermeticTests(unittest.TestCase):
-    def test_the_declared_eres_are_the_loops_and_they_select_what_they_say(self):
-        F = FACTS["hermetic_tests"]
-        body = fn("hermetic_tests_advisory")
-        re_line = [ln.strip() for ln in body.splitlines() if ln.strip().startswith("re=$'")][0]
-        tp = re.search(r"grep -E '([^']+)'", body).group(1)
-        r = subprocess.run(["bash", "-c", re_line + '\nprintf "%s" "$re"'], capture_output=True, text=True)
-        self.assertEqual([tp, r.stdout], [F["test_path_ere"], F["history_read_ere"]])
+    F = FACTS["hermetic_tests"]
+
+    def test_the_declared_eres_select_what_they_say(self):
         grep = lambda ere, s: subprocess.run(["grep", "-qE", ere], input=s, text=True).returncode == 0  # noqa: E731
-        self.assertTrue(grep(F["test_path_ere"], "tests/tooling/x.test.ts"))
-        self.assertFalse(grep(F["test_path_ere"], "src/app.ts"))
-        self.assertTrue(grep(F["history_read_ere"], "git('rev-list', '--grep=^iteration 57', 'HEAD')"))
-        self.assertFalse(grep(F["history_read_ere"], "expect(add(1, 2)).toBe(3)"))
+        self.assertTrue(grep(self.F["test_path_ere"], "tests/tooling/x.test.ts"))
+        self.assertFalse(grep(self.F["test_path_ere"], "src/app.ts"))
+        self.assertTrue(grep(self.F["history_read_ere"], "git('rev-list', '--grep=^iteration 57', 'HEAD')"))
+        self.assertFalse(grep(self.F["history_read_ere"], "expect(add(1, 2)).toBe(3)"))
+
+    # gate.hermetic_tests_advisory is being ported (docs/c1/STAGE3A.md "Not
+    # yet ported": gate.py advisories); these run as soon as it exists.
+    @unittest.skipUnless(hasattr(core_gate, "hermetic_tests_advisory"),
+                         "awaits the port of gate.hermetic_tests_advisory (docs/c1/STAGE3A.md 'Not yet ported')")
+    def test_the_declared_eres_are_the_loops_constants(self):
+        """The loop's two EREs (gate.py constants, grep -E text) are the
+        declared ones byte for byte."""
+        self.assertEqual(core_gate.HERMETIC_TEST_PATH_ERE, self.F["test_path_ere"])
+        self.assertEqual(core_gate.HERMETIC_HISTORY_READ_ERE, self.F["history_read_ere"])
+
+    @unittest.skipUnless(hasattr(core_gate, "hermetic_tests_advisory"),
+                         "awaits the port of gate.hermetic_tests_advisory (docs/c1/STAGE3A.md 'Not yet ported')")
+    def test_the_declared_eres_are_the_loops(self):
+        """Behaviour: for each (path, line) the loop's advisory names the file
+        exactly when grep -E with the DECLARED EREs selects it (a tracked test
+        path, not under node_modules/, whose text reads history)."""
+        grep = lambda ere, s: subprocess.run(["grep", "-qE", ere], input=s, text=True).returncode == 0  # noqa: E731
+        reads = ["git('rev-list', '--grep=^iteration 57', 'HEAD')", "execSync('git log -1 HEAD')",
+                 "git show HEAD~1:src/a.ts", "run(['git', 'show', 'v1:docs/x.md'])", "git blame src/a.ts",
+                 "git diff HEAD~2 -- src", "git(['diff', 'HEAD~1'])"]
+        plain = ["expect(add(1, 2)).toBe(3)", "HEAD_COUNT = 3", "git diff --stat", "git status"]
+        paths = ["tests/tooling/x.test.ts", "src/app.ts", "spec/a_spec.rb", "pkg/util_test.go",
+                 "tests/test_cli.py", "node_modules/dep/tests/y.test.js", "lib/x.spec.js"]
+        for path in paths:
+            for line in reads + plain:
+                expected = (grep(self.F["test_path_ere"], path) and not path.startswith("node_modules/")
+                            and grep(self.F["history_read_ere"], line))
+                with self.subTest(path=path, line=line):
+                    tmp = Path(tempfile.mkdtemp(prefix="pk-ds-h-"))
+                    self.addCleanup(shutil.rmtree, tmp, True)
+                    (tmp / path).parent.mkdir(parents=True, exist_ok=True)
+                    (tmp / path).write_text(line + "\n")
+                    (tmp / "artifacts").mkdir()
+                    subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+                    subprocess.run(["git", "-C", str(tmp), "add", "-A"], check=True)
+                    r = call_core("gate.hermetic_tests_advisory", cwd=tmp)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    named = "ADVISORY: 1 test files appear to read git history (" + path + ")"
+                    self.assertEqual(named in r.stdout + r.stderr, bool(expected), r.stdout + r.stderr)
+
+
+def _leading_literal(node):
+    """The literal a printed string starts with: "x", "x %d" % v, "x" + v, f"x{v}"."""
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mod, ast.Add)):
+        return _leading_literal(node.left)
+    if isinstance(node, ast.JoinedStr) and node.values:
+        return _leading_literal(node.values[0])
+    return None
+
+
+def print_sites():
+    """[(module.fn, stream, text)] for every out()/err() call in the package
+    (ctx.out = stdout, ctx.err = stderr — the bash `echo` and `echo >&2`)."""
+    import ast
+    sites = []
+    for path in sorted(PACKAGE.glob("*.py")):
+        for top in ast.parse(path.read_text(encoding="utf-8")).body:
+            if not isinstance(top, ast.FunctionDef):
+                continue
+            for node in ast.walk(top):
+                if isinstance(node, ast.Call) and call_name(node) in ("out", "err") and node.args:
+                    text = _leading_literal(node.args[0])
+                    if text is not None:
+                        sites.append((f"{path.stem}.{top.name}",
+                                      "stdout" if call_name(node) == "out" else "stderr", text))
+    return sites
 
 
 class LoopLines(unittest.TestCase):
     def test_every_declared_line_is_printed_on_its_declared_stream(self):
+        import ast
+        all_sites = print_sites()
+        self.assertTrue(any(t.startswith("=== Iteration ") for _, _, t in all_sites), "the sweep is not vacuous")
         for key, line in FACTS["loop_lines"]["lines"].items():
             with self.subTest(line=key):
-                sites = [ln for ln in SRC.splitlines()
-                         if re.search(r'\b(echo|printf)\b[^\n]*"' + re.escape(line["prefix"].split("$")[0]), ln)]
+                sites = [(fn, stream) for fn, stream, t in all_sites if t.startswith(line["prefix"])]
                 self.assertTrue(sites, key)
                 if line["stream"].startswith("artifacts/logs/"):
-                    # printed inside the watchdog subshell, whose stdout AND stderr go to the log
-                    fnname = "deadline_lastresort_commit"
-                    self.assertTrue(all(ln in fn(fnname) for ln in sites), key)
-                    call = re.search(r'\n    deadline_lastresort_commit\n  \) >>"\$ARTIFACTS_DIR/'
-                                     + re.escape(line["stream"][len("artifacts/"):]) + r'" 2>&1', SRC)
-                    self.assertTrue(call, "the kill-mode caller must redirect to " + line["stream"])
+                    # printed by the last-resort commit, which the watchdog's
+                    # forked child runs with its stdout AND stderr on the log
+                    self.assertEqual({fn for fn, _ in sites}, {"wrapup.deadline_lastresort_commit"}, key)
+                    arm = core_src("watchdog.arm_deadline_watchdog")
+                    opened = arm.index('os.open(S.art("' + line["stream"][len("artifacts/"):] + '")')
+                    for fd in ("os.dup2(fd, 1)", "os.dup2(fd, 2)"):
+                        self.assertLess(opened, arm.index(fd), fd)
+                        self.assertLess(arm.index(fd), arm.index("_child("), fd)
+                    # the kill-mode call is the forked child's alone; every other caller is wrap-up mode
+                    callers = 0
+                    for path in sorted(PACKAGE.glob("*.py")):
+                        for top in ast.parse(path.read_text(encoding="utf-8")).body:
+                            if not isinstance(top, ast.FunctionDef):
+                                continue
+                            for c in ast.walk(top):
+                                if isinstance(c, ast.Call) and call_name(c) == "deadline_lastresort_commit":
+                                    callers += 1
+                                    mode = c.args[0].value if c.args else "kill"
+                                    self.assertEqual(mode == "kill", f"{path.stem}.{top.name}" == "watchdog._child",
+                                                     f"{path.stem}.{top.name}")
+                    self.assertGreater(callers, 1)
                     continue
-                for ln in sites:
-                    self.assertEqual(">&2" in ln, line["stream"] == "stderr", ln)
+                for fn, stream in sites:
+                    self.assertEqual(stream, line["stream"], f"{key}: {fn}")
 
 
 class VerifyBreaker(unittest.TestCase):
     def test_the_breaker_reason(self):
-        self.assertIn('reason: "' + FACTS["verify_breaker"]["reason"] + '"', fn("record_verify_failure"))
+        """Behaviour: gate.record_verify_failure at its last attempt writes
+        phase-blocked.json with the declared reason."""
+        tmp = Path(tempfile.mkdtemp(prefix="pk-ds-vb-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "artifacts").mkdir()
+        subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+        log = tmp / "verify.log"
+        log.write_text("FAIL\n")
+        r = call_core("gate.record_verify_failure", "bash scripts/phasekit-verify.sh", "verify", 1, str(log),
+                      cwd=tmp, state={"VERIFY_MAX_ATTEMPTS": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        blocked = json.loads((tmp / "artifacts" / "phase-blocked.json").read_text())
+        self.assertEqual(blocked["reason"], FACTS["verify_breaker"]["reason"])
 
 
 class ScaffoldManifest(unittest.TestCase):

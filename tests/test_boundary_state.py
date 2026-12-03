@@ -54,6 +54,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -93,11 +94,37 @@ def _extract_block(start_re, end_re):
     raise AssertionError(f"could not extract {start_re!r} from the loop")
 
 
-BOUNDARY_BLOCK = _extract_block(r"^# --- Boundary state \(v0\.14\.5\)", r"^# --- Deadline watchdog")
+# C1 stage 1: the shipped loop is a shim over phasekit_core, so the bash
+# blocks the white-box classes extracted no longer exist. In their place the
+# prelude defines each function they call as a call into the PORTED Python
+# function of the same name (tests/_core_bridge.py), with the bash calling
+# convention — the test bodies and their assertions are unchanged
+# (docs/c1/STAGE1.md, "White-box tests").
+CORE_BRIDGE = Path(__file__).resolve().parent / "_core_bridge.py"
+CORE_BRIDGE_FUNCS = ("boundary_begin", "boundary_advance", "boundary_step", "boundary_mark_killed",
+                     "verify_memo_record", "verify_memo_hit", "verify_memo_exact_tree",
+                     "verify_memo_record_red", "verify_memo_hit_red", "normalize_deferral_keys",
+                     "_boundary_derive", "_boundary_kill_probe", "_boundary_synthesize_completion",
+                     "gate_status_snapshot", "gate_footprint_diff", "gate_footprint_json",
+                     "gate_footprint_restore")
+CORE_BRIDGE_BLOCK = (
+    '_core() { ROOT_DIR="$ROOT_DIR" ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT_DIR/artifacts}" '
+    'ENGINE_DIR="${ENGINE_DIR:-$ROOT_DIR}" SQUASH_TARGET="${SQUASH_TARGET:-}" '
+    'ITERATION_MODE="${ITERATION_MODE:-standard}" python3 "%s" "$@"; }\n' % CORE_BRIDGE
+    + "".join('%s() { _core %s "$@"; }\n' % (f, f) for f in CORE_BRIDGE_FUNCS))
+try:
+    BOUNDARY_BLOCK = _extract_block(r"^# --- Boundary state \(v0\.14\.5\)", r"^# --- Deadline watchdog")
+except AssertionError:
+    BOUNDARY_BLOCK = CORE_BRIDGE_BLOCK
 
 
 def _transient_array():
     m = re.search(r"^TRANSIENT_SIGNALS=\((.*?)^\)", SOURCE, re.S | re.M)
+    if m is None:   # C1 stage 1: the vocabulary is phasekit_core's (ctx.TRANSIENT_SIGNALS)
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core.ctx import TRANSIENT_SIGNALS
+        return "TRANSIENT_SIGNALS=(" + " ".join('"%s"' % n for n in TRANSIENT_SIGNALS) + ")"
     names = re.findall(r'^\s*"([^"]+)"\s*$', m.group(1), re.M)
     return "TRANSIENT_SIGNALS=(" + " ".join('"%s"' % n for n in names) + ")"
 
@@ -750,7 +777,10 @@ artifact_written_this_iteration() { return 1; }
 # v0.14.6: artifact_never_landed is the SHIPPED definition, never a stub — a
 # stub here (and a `command -v`-skipped block in test_deadline_watchdog.py)
 # masked the fork-visibility defect of run 682 from all 550 tests.
-STUBS += _extract_block(r"^artifact_never_landed\(\) \{", r"^\}") + "\n}\n"
+try:
+    STUBS += _extract_block(r"^artifact_never_landed\(\) \{", r"^\}") + "\n}\n"
+except AssertionError:
+    pass   # C1 stage 1: see BOUNDARY_BLOCK
 
 
 class Primitives(unittest.TestCase):
@@ -1938,7 +1968,10 @@ class GateFootprint(unittest.TestCase):
         self.assertEqual(self._vf(repo3)["gate_footprint"], ["measure.txt"], out2)
 
 
-FOOTPRINT_BLOCK = _extract_block(r"^# --- verify-gate footprint \(v0\.14\.10\)", r"^run_contracts_gate\(\) \{")
+try:
+    FOOTPRINT_BLOCK = _extract_block(r"^# --- verify-gate footprint \(v0\.14\.10\)", r"^run_contracts_gate\(\) \{")
+except AssertionError:
+    FOOTPRINT_BLOCK = CORE_BRIDGE_BLOCK   # C1 stage 1: see BOUNDARY_BLOCK
 
 
 class FootprintPrimitives(unittest.TestCase):
@@ -2135,6 +2168,7 @@ gate_footprint_restore "$f"
 
 
 class StructuralPins(unittest.TestCase):
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_gate_measures_its_footprint_around_the_command_and_restores_before_the_verdict (the bash text it pinned is gone)")
     def test_the_gate_measures_its_footprint_around_the_command_and_restores_before_the_verdict(self):
         fn = _extract_block(r"^run_verify_gate\(\) \{", r"^\}")
         first = fn.index('gate_status_snapshot "$fp_before"')
@@ -2214,6 +2248,7 @@ class StructuralPins(unittest.TestCase):
         self.assertIn("status --porcelain -z --untracked-files=all", snap)
         self.assertIn("read -r -d ''", snap)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_no_jq_filter_uses_a_variable_named_label (the bash text it pinned is gone)")
     def test_no_jq_filter_uses_a_variable_named_label(self):
         # v0.14.11: `label` is a jq keyword and the runtime container's jq 1.6
         # rejects `$label` as a variable ("unexpected label, expecting IDENT")
@@ -2263,6 +2298,7 @@ class StructuralPins(unittest.TestCase):
         self.assertIn("scripts/verify-in-container.sh", (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text())
         self.assertIn("scripts/verify-in-container.sh", (REPO_ROOT / "docs" / "RELEASING.md").read_text())
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_contract_declares_the_footprint_keys_and_the_convention (the bash text it pinned is gone)")
     def test_the_contract_declares_the_footprint_keys_and_the_convention(self):
         m = json.loads(MANIFEST.read_text())
         entry = [a for a in m["artifacts"] if a["name"] == "phase-verify-failed.json"][0]
@@ -2287,6 +2323,7 @@ class StructuralPins(unittest.TestCase):
         probe = [e for e in m["env"] if e["name"] == "PHASEKIT_BOUNDARY_KILL_PROBE"][0]
         self.assertIn("gate:footprint", probe["semantics"])
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_wrapup_commit_keys_the_deferrals_it_sweeps (the bash text it pinned is gone)")
     def test_the_wrapup_commit_keys_the_deferrals_it_sweeps(self):
         fn = _extract_block(r"^wrapup_commit\(\) \{", r"^\}")
         # v0.18.2: the wrap-up stages through stage_all (the loud path)
@@ -2294,6 +2331,7 @@ class StructuralPins(unittest.TestCase):
         prep = _extract_block(r"^prepare_verdicts_for_landing\(\) \{", r"^\}")
         self.assertIn("normalize_deferral_keys", prep)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_red_memo_is_honoured_only_at_loop_start (the bash text it pinned is gone)")
     def test_the_red_memo_is_honoured_only_at_loop_start(self):
         fn = _extract_block(r"^run_verify_gate\(\) \{", r"^\}")
         self.assertIn('"${BOUNDARY_WALK_CONTEXT:-}" == "stranded"', fn)
@@ -2301,11 +2339,13 @@ class StructuralPins(unittest.TestCase):
         self.assertEqual(land.count('BOUNDARY_WALK_CONTEXT=""'), 5, "every return resets the walk context (v0.18.0: + the kept-out claim's)")
         self.assertNotIn("trap ", land)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_synthesized_completion_has_no_wall_clock_field (the bash text it pinned is gone)")
     def test_the_synthesized_completion_has_no_wall_clock_field(self):
         fn = _extract_block(r"^_boundary_synthesize_completion\(\) \{", r"^\}")
         self.assertNotIn("ts:", fn)
         self.assertNotIn("date ", fn)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_only_land_boundary_advances_the_record (the bash text it pinned is gone)")
     def test_only_land_boundary_advances_the_record(self):
         calls = [m.start() for m in re.finditer(r"^\s+boundary_advance ", SOURCE, re.M)]
         fn_start = SOURCE.index("\n_land_boundary() {")
@@ -2314,6 +2354,7 @@ class StructuralPins(unittest.TestCase):
         for pos in calls:
             self.assertTrue(fn_start < pos < fn_end, "boundary_advance called outside land_boundary")
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_every_entry_point_calls_land_boundary (the bash text it pinned is gone)")
     def test_every_entry_point_calls_land_boundary(self):
         sites = re.findall(r"^\s+land_boundary (\S+) (\w+)", SOURCE, re.M)
         contexts = {ctx for _, ctx in sites}
@@ -2327,6 +2368,7 @@ class StructuralPins(unittest.TestCase):
                     "clear_consumed_batons_at_completion", "squash_to_target"):
             self.assertNotRegex(main_flow, rf"^\s+{old}\b", f"{old} is called at a site instead of inside the sequence")
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_record_is_transient_and_hidden (the bash text it pinned is gone)")
     def test_the_record_is_transient_and_hidden(self):
         for arr in ("TRANSIENT_SIGNALS", "HIDDEN_TRANSIENTS"):
             m = re.search(rf"^{arr}=\((.*?)^\)", SOURCE, re.S | re.M)
@@ -2348,11 +2390,13 @@ class StructuralPins(unittest.TestCase):
         approval = [a for a in m["artifacts"] if a["name"] == "phase-approval.json"][0]
         self.assertIn("final_phase", approval["keys"])
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_watchdog_names_the_step_it_interrupted (the bash text it pinned is gone)")
     def test_the_watchdog_names_the_step_it_interrupted(self):
         fn = _extract_block(r"^deadline_lastresort_commit\(\) \{", r"^\}")
         self.assertIn('boundary_mark_killed "$mode"', fn)
         self.assertLess(fn.index("boundary_mark_killed"), fn.index("for attempt in 1 2 3 4 5"))
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_verify_gate_consults_the_memo_after_the_contracts_gate (the bash text it pinned is gone)")
     def test_the_verify_gate_consults_the_memo_after_the_contracts_gate(self):
         fn = _extract_block(r"^run_verify_gate\(\) \{", r"^\}")
         self.assertLess(fn.index("run_contracts_gate"), fn.index("verify_memo_hit"))
@@ -2360,6 +2404,7 @@ class StructuralPins(unittest.TestCase):
         self.assertIn("verify_memo_exact_tree", fn)
         self.assertLess(fn.index('echo "  Verify passed."'), fn.index("verify_memo_record"))
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_commit_from_artifact_normalizes_deferral_keys_before_staging (the bash text it pinned is gone)")
     def test_commit_from_artifact_normalizes_deferral_keys_before_staging(self):
         fn = _extract_block(r"^_commit_from_artifact\(\) \{", r"^\}")
         self.assertLess(fn.index("prepare_verdicts_for_landing"), fn.index('stage_landing_tree "$file"'))
@@ -2367,6 +2412,7 @@ class StructuralPins(unittest.TestCase):
         stage = _extract_block(r"^stage_landing_tree\(\) \{", r"^\}")
         self.assertIn('git add -f "$1"', stage)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_final_unrecorded_discriminator_requires_no_completion_touch_since_the_approval (the bash text it pinned is gone)")
     def test_the_final_unrecorded_discriminator_requires_no_completion_touch_since_the_approval(self):
         fn = _extract_block(r"^approval_final_unrecorded\(\) \{", r"^\}")
         self.assertIn('git rev-list "$ap_commit..HEAD" -- artifacts/project-complete.json', fn)
@@ -2379,6 +2425,7 @@ class StructuralPins(unittest.TestCase):
         self.assertNotIn("|| break", fn)
         self.assertIn("approval_final_unrecorded", SOURCE.split("# --- Boundary recovery at loop start")[1])
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_record_writes_are_locked_and_tmp_files_live_under_logs (the bash text it pinned is gone)")
     def test_record_writes_are_locked_and_tmp_files_live_under_logs(self):
         fn = _extract_block(r"^_boundary_write\(\) \{", r"^\}")
         self.assertIn('flock -w 5 9', fn)
@@ -2391,6 +2438,7 @@ class StructuralPins(unittest.TestCase):
         self.assertNotIn('"$file.tmp"', norm)
         self.assertNotIn("REFUSED", norm)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_commit_from_artifact_normalizes_both_artifacts_but_only_unlanded_ones (the bash text it pinned is gone)")
     def test_commit_from_artifact_normalizes_both_artifacts_but_only_unlanded_ones(self):
         fn = _extract_block(r"^_commit_from_artifact\(\) \{", r"^\}")
         self.assertIn("prepare_verdicts_for_landing", fn)
@@ -2400,10 +2448,12 @@ class StructuralPins(unittest.TestCase):
         wd = _extract_block(r"^deadline_lastresort_commit\(\) \{", r"^\}")
         self.assertIn("normalize_deferral_keys", wd)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_iteration_start_begins_a_new_boundary_after_cleanup (the bash text it pinned is gone)")
     def test_iteration_start_begins_a_new_boundary_after_cleanup(self):
         i = SOURCE.index("  cleanup_artifacts\n  boundary_begin \"$iteration\"\n  touch \"$ITER_START_MARKER\"")
         self.assertGreater(i, 0)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_label_is_read_from_the_marker_only_inside_boundary_begin (the bash text it pinned is gone)")
     def test_the_label_is_read_from_the_marker_only_inside_boundary_begin(self):
         """v0.14.8: one reader, one key, no branch-name parsing anywhere."""
         fn = _extract_block(r"^boundary_begin\(\) \{", r"^\}")
@@ -2428,6 +2478,7 @@ class StructuralPins(unittest.TestCase):
         # asserting iteration == 129 while branch == "iter/1-test")
         self.assertIn("supervising_iteration_json", BOUNDARY_BLOCK)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_the_sequence_keeps_every_gate (the bash text it pinned is gone)")
     def test_the_sequence_keeps_every_gate(self):
         """Nothing loosens: the gates the kickoff names are still called from
         the commit path the sequence uses."""
@@ -2439,6 +2490,7 @@ class StructuralPins(unittest.TestCase):
         wd = _extract_block(r"^deadline_lastresort_commit\(\) \{", r"^\}")
         self.assertIn("_disarm_deploy_artifact ready-to-deploy.json", wd)
 
+    @unittest.skip("C1 stage 1: rewritten in stage 1 — CoreStructuralPins.test_completion_is_terminal_at_every_landing_site_and_the_loop_top (the bash text it pinned is gone)")
     def test_completion_is_terminal_at_every_landing_site_and_the_loop_top(self):
         """v0.14.9: every site that lands a final boundary tests
         boundary_complete right after land_boundary and ends in
@@ -2486,3 +2538,458 @@ class StructuralPins(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# C1 stage 1: StructuralPins, rewritten against phasekit_core's source
+# ---------------------------------------------------------------------------
+# The bash pins above read the loop's text, which no longer exists (the loop
+# is a shim over phasekit_core). Each is rewritten here asserting the same
+# fact against the module that now carries it; docs/c1/STAGE1.md maps them
+# one to one.
+
+def _core_src(qualname):
+    import inspect
+    import sys
+    sys.path.insert(0, str(REPO_ROOT))
+    import importlib
+    mod, _, fn = qualname.rpartition(".")
+    m = importlib.import_module("phasekit_core." + mod)
+    return inspect.getsource(getattr(m, fn) if fn else m)
+
+
+def _core_all():
+    return {p.name: p.read_text() for p in (REPO_ROOT / "phasekit_core").glob("*.py")}
+
+
+class CoreStructuralPins(unittest.TestCase):
+    def test_the_gate_measures_its_footprint_around_the_command_and_restores_before_the_verdict(self):
+        fn = _core_src("gate.run_verify_gate")
+        first = fn.index("fp_before = gate_status_snapshot()")
+        pend = fn.index("gate_pending_record(fp_before, cmd, label)")
+        cmd = fn.index("subprocess.run(argv")
+        second = fn.index("fp_after = gate_status_snapshot()")
+        probe = fn.index('journal.boundary_kill_probe("gate", "footprint")')
+        restore = fn.index("gate_footprint_restore(paths)")
+        clear = fn.index("gate_pending_clear()")
+        green = fn.index('out("  Verify passed.")')
+        self.assertLess(fn.index("verify_memo_hit("), first, "a memo hit runs no command and measures nothing")
+        for a, b in ((first, pend), (pend, cmd), (cmd, second), (second, probe), (probe, restore),
+                     (restore, clear), (clear, green)):
+            self.assertLess(a, b)
+        self.assertIn("green = status == 0 and footprint is None", fn, "green needs BOTH")
+        self.assertIn('record_verify_failure(cmd, label, status, log, "", footprint)', fn)
+        self.assertIn("verify_memo_record_red(memo_tree, label, cmd, status, log, footprint)", fn)
+        self.assertIn('record_verify_failure(cmd, label, code, memo_log, "memo",', fn)
+        main = _core_src("loop._body")
+        self.assertLess(main.index("gate.gate_settle_pending()"), main.index("recover.recovery_arm()"))
+        settle = _core_src("gate.gate_settle_pending")
+        self.assertIn('record_verify_failure(cmd, label, None, log, "settle", fp)', settle)
+        self.assertLess(settle.index("gate_pending_restore_now()"), settle.index("record_verify_failure"))
+        self.assertIn("gate_pending_clear()", settle)
+        self.assertIn('if mode in ("memo", "settle"):\n        attempts = prior', _core_src("gate.record_verify_failure"))
+        diff = _core_src("gate.gate_footprint_diff")
+        self.assertIn('skip.add("artifacts/session-handoff.json")', diff)
+        self.assertLess(diff.index('key.startswith("artifacts/logs/")'), diff.index('"D" in bmap.get(key, "")'))
+        self.assertIn('"--literal-pathspecs", "-C"', _core_src("gate._gate_git"))
+        rest = _core_src("gate.gate_footprint_restore")
+        bare = re.findall(r'(?<![_\w])git\("', rest)
+        self.assertEqual(len(bare), 1, "only check-ignore is a bare git call")
+        self.assertIn('git("-C", S.ROOT_DIR, "check-ignore"', rest)
+        self.assertLess(rest.index("check-ignore"), rest.index("shutil.rmtree"))
+        self.assertIn("base64.b64encode", _core_src("gate._b64"))
+        lr = _core_src("wrapup.deadline_lastresort_commit")
+        self.assertLess(lr.index("pending = True"), lr.index('git_ok("add", "-A")'))
+        self.assertNotIn("gate_pending_restore_now", lr, "no restore races the running gate")
+        red = _core_src("gate.verify_memo_record_red")
+        self.assertIn('"gate_footprint": footprint', red)
+        writer = _core_src("gate.record_verify_failure")
+        for key in ('"gate_footprint"', '"gate_footprint_rule"', '"gate_footprint_recipe"'):
+            self.assertIn(key, writer)
+        snap = _core_src("gate.gate_status_snapshot")
+        self.assertIn('"status", "--porcelain", "-z", "--untracked-files=all"', snap)
+
+    def test_no_jq_filter_uses_a_variable_named_label(self):
+        # the core writes JSON without jq: no jq filter, so no reserved-word
+        # binding can exist; the records still carry the KEY `label`
+        for name, text in _core_all().items():
+            if name == "plan.py":
+                continue
+            self.assertNotIn("jq ", re.sub(r"(?m)#.*$|\"\"\"[\s\S]*?\"\"\"", "", text).replace("`jq", ""), name)
+        for qual in ("gate.record_verify_failure", "gate.verify_memo_record", "gate.verify_memo_record_red",
+                     "gate.gate_pending_record"):
+            self.assertIn('"label": label', _core_src(qual), qual)
+        self.assertIn('key.startswith("artifacts/logs/")', _core_src("gate.gate_footprint_diff"))
+
+    def test_the_contract_declares_the_footprint_keys_and_the_convention(self):
+        m = json.loads(MANIFEST.read_text())
+        entry = [a for a in m["artifacts"] if a["name"] == "phase-verify-failed.json"][0]
+        for key in ("gate_footprint", "gate_footprint_rule", "gate_footprint_recipe"):
+            self.assertIn(key, entry["keys"])
+        conv = [c for c in m["conventions"] if c["name"] == "verify-gate-read-only"][0]
+        self.assertEqual(conv["marker"], GATE_RULE_MARKER)
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import gate
+        self.assertTrue(gate.GATE_FOOTPRINT_RULE.startswith(GATE_RULE_MARKER))
+
+    def test_the_wrapup_commit_keys_the_deferrals_it_sweeps(self):
+        fn = _core_src("wrapup.wrapup_commit")
+        self.assertLess(fn.index("commit.prepare_verdicts_for_landing()"), fn.index("commit.stage_all()"))
+        self.assertIn("normalize_deferral_keys", _core_src("commit.prepare_verdicts_for_landing"))
+
+    def test_the_red_memo_is_honoured_only_at_loop_start(self):
+        self.assertIn('S.BOUNDARY_WALK_CONTEXT == "stranded"', _core_src("gate.run_verify_gate"))
+        land = _core_src("landing._land_boundary")
+        self.assertEqual(land.count('S.BOUNDARY_WALK_CONTEXT = ""'), 5, "every return resets the walk context")
+
+    def test_the_synthesized_completion_has_no_wall_clock_field(self):
+        fn = _core_src("landing.synthesize_completion")
+        self.assertNotIn('"ts"', fn)
+        self.assertNotIn("now_iso", fn)
+        self.assertNotIn("time.", fn)
+
+    def test_only_land_boundary_advances_the_record(self):
+        sites = []
+        for name, text in _core_all().items():
+            for m in re.finditer(r"boundary_advance\(", text):
+                line = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.start())]
+                if line.lstrip().startswith("def "):
+                    continue
+                sites.append((name, m.start()))
+        self.assertTrue(sites)
+        land = _core_all()["landing.py"]
+        start = land.index("def _land_boundary(")
+        end = land.index("\ndef ", start + 1)
+        for name, pos in sites:
+            self.assertEqual(name, "landing.py")
+            self.assertTrue(start < pos < end, "boundary_advance called outside _land_boundary")
+
+    def test_every_entry_point_calls_land_boundary(self):
+        loop = _core_all()["loop.py"]
+        ctxs = set(re.findall(r'land_boundary\([^,]+, "(\w+)"', loop))
+        self.assertEqual(ctxs, {"stranded", "iteration", "completion"})
+        self.assertIn('land_boundary(recover_from, "stranded", 1)', loop)
+        self.assertIn('land_boundary(1, "iteration", 1)', loop)
+        self.assertIn('land_boundary(1, "completion", approval_fresh)', loop)
+        for old in ("ensure_squashed_or_block", "commit_pending_approval_first", "rest_on_target",
+                    "clear_consumed_batons_at_completion", "squash_to_target"):
+            self.assertNotIn(old, loop, f"{old} is called at a site instead of inside the sequence")
+
+    def test_the_record_is_transient_and_hidden(self):
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core.ctx import HIDDEN_TRANSIENTS, TRANSIENT_SIGNALS
+        self.assertIn("boundary-state.json", TRANSIENT_SIGNALS)
+        self.assertIn("boundary-state.json", HIDDEN_TRANSIENTS)
+        m = json.loads(MANIFEST.read_text())
+        entry = [a for a in m["artifacts"] if a["name"] == "boundary-state.json"][0]
+        self.assertTrue(entry["transient_signal"] and entry["hidden"])
+        for key in ("step", "final", "sha_at_step", "verify_memo", "killed_after", "pass", "iteration"):
+            self.assertIn(key, entry["keys"])
+
+    def test_the_watchdog_names_the_step_it_interrupted(self):
+        fn = _core_src("wrapup.deadline_lastresort_commit")
+        self.assertIn("journal.boundary_mark_killed(mode)", fn)
+        self.assertLess(fn.index("boundary_mark_killed"), fn.index("for _ in range(5):"))
+
+    def test_the_verify_gate_consults_the_memo_after_the_contracts_gate(self):
+        fn = _core_src("gate.run_verify_gate")
+        self.assertLess(fn.index("run_contracts_gate()"), fn.index("verify_memo_hit("))
+        self.assertLess(fn.index('"VERIFY_SKIP"'), fn.index("verify_memo_hit("))
+        self.assertIn("verify_memo_exact_tree()", fn)
+        self.assertLess(fn.index('out("  Verify passed.")'), fn.index("verify_memo_record(memo_tree"))
+
+    def test_commit_from_artifact_normalizes_deferral_keys_before_staging(self):
+        fn = _core_src("commit._commit_from_artifact")
+        self.assertLess(fn.index("prepare_verdicts_for_landing()"), fn.index("stage_landing_tree(file"))
+        self.assertLess(fn.index("prepare_verdicts_for_landing()"), fn.index("gate.run_verify_gate()"))
+        self.assertIn('git("add", "-f", force_add)', _core_src("commit.stage_landing_tree"))
+
+    def test_the_final_unrecorded_discriminator_requires_no_completion_touch_since_the_approval(self):
+        fn = _core_src("recover.approval_final_unrecorded")
+        self.assertIn('"rev-list", "%s..HEAD" % ap_commit, "--", "artifacts/project-complete.json"', fn)
+        self.assertIn('_landing_commit_of("artifacts/phase-approval.json")', fn)
+        anchor = _core_src("recover._landing_commit_of")
+        self.assertIn("!= blob:\n            continue", anchor, "the anchor is the OLDEST commit carrying the blob")
+        self.assertNotIn("break", anchor)
+        self.assertIn("approval_final_unrecorded()", _core_src("recover.recovery_arm"))
+
+    def test_record_writes_are_locked_and_tmp_files_live_under_logs(self):
+        fn = _core_src("journal.write")
+        self.assertIn("_lock_wait(lfd)", fn)
+        self.assertIn('".boundary-state.%d.tmp" % os.getpid()', fn)
+        self.assertIn("deadline = time.monotonic() + seconds", _core_src("journal._lock_wait"))
+        norm = _core_src("commit.normalize_deferral_keys")
+        self.assertIn("rewrite_json_keeping_mtime(f, obj)", norm)
+        rw = _core_src("commit.rewrite_json_keeping_mtime")
+        self.assertIn('".rewrite.%d.tmp" % os.getpid()', rw)
+        self.assertIn("os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))", rw, "a loop rewrite keeps the mtime")
+        self.assertNotIn("REFUSED", norm)
+
+    def test_commit_from_artifact_normalizes_both_artifacts_but_only_unlanded_ones(self):
+        self.assertIn("prepare_verdicts_for_landing()", _core_src("commit._commit_from_artifact"))
+        prep = _core_src("commit.prepare_verdicts_for_landing")
+        self.assertIn('for a in ("phase-approval.json", "project-complete.json"):', prep)
+        self.assertIn("if not recover.artifact_never_landed(S.art(a)):\n            continue", prep)
+        self.assertIn("normalize_deferral_keys", _core_src("wrapup.deadline_lastresort_commit"))
+
+    def test_iteration_start_begins_a_new_boundary_after_cleanup(self):
+        self.assertIn("cleanup_artifacts()\n        journal.boundary_begin(iteration)\n        try:\n            os.utime(S.ITER_START_MARKER, None)",
+                      _core_src("loop._body"))
+
+    def test_the_label_is_read_from_the_marker_only_inside_boundary_begin(self):
+        fn = _core_src("journal.boundary_begin")
+        self.assertIn('"schema": 2,', fn)
+        self.assertIn('"pass": int(str(pass_n)),', fn)
+        self.assertIn('"iteration": iteration,', fn)
+        self.assertIn("iteration = supervising_iteration_json()", fn)
+        reader = _core_src("journal.supervising_iteration_json")
+        self.assertIn('"iteration-mode.json"', reader)
+        base = _core_src("commit.iteration_base_sha")
+        self.assertIn('"%s:artifacts/iteration-mode.json" % c', base)
+        outside = []
+        for name, text in _core_all().items():
+            text = text.replace(reader, "").replace(base, "")
+            for ln in text.splitlines():
+                if "iteration-mode.json" in ln and not ln.lstrip().startswith("#") and not ln.lstrip().startswith(("\"", "'")) \
+                        and "out(" not in ln and "err(" not in ln and '"""' not in ln:
+                    outside.append((name, ln))
+        self.assertEqual([o for o in outside if o[0] != "plan.py"], [], "a read of the marker outside its two readers")
+
+    def test_the_sequence_keeps_every_gate(self):
+        fn = _core_src("commit._commit_from_artifact")
+        for g in ("gate.run_verify_gate", "staged_touches_security_pair", "post_verify_commit_gates", "stage_landing_tree"):
+            self.assertIn(g, fn)
+        self.assertIn("unstage_transient_adds()", _core_src("commit.stage_landing_tree"))
+        self.assertIn('_disarm_deploy_artifact("ready-to-deploy.json")', _core_src("wrapup.deadline_lastresort_commit"))
+
+    def test_completion_is_terminal_at_every_landing_site_and_the_loop_top(self):
+        loop = _core_src("loop._body")
+        sites = [m.start() for m in re.finditer(r"landing\.land_boundary\(", loop)]
+        self.assertEqual(len(sites), 4)
+        for pos in sites:
+            after = loop[pos:pos + 400]
+            self.assertIn("if recover.boundary_complete():", after)
+            self.assertIn("finish_complete", after)
+        top = loop[loop.index("while iteration <= S.MAX_ITERATIONS:"):]
+        top = top[:top.index('out("=== Iteration %d ===" % iteration)')]
+        self.assertLess(top.index("boundary_complete_here"), top.index("os.path.isfile(S.WRAPUP_SENTINEL)"))
+        self.assertLess(top.index("boundary_complete_here"), top.index("deadline pacing"))
+        self.assertIn("if recover.boundary_complete():", _core_src("wrapup.wrapup_commit"))
+        self.assertIn("if recover.boundary_complete():", _core_src("wrapup.deadline_lastresort_commit"))
+
+
+class ReviewLandingFixes(unittest.TestCase):
+    """C1 stage 4: the landing-core review's findings L1-L6 (foundry-meta
+    reviews/PROGRAMME-2026-11-08-audit.md, 2026-12-03 10:05Z; design §5.2),
+    each with its regression test. L1 drives the loop in this layout; the
+    rest drive the ported functions."""
+
+    # -- L1: SIGTERM runs the exit trap (bash ran `trap … EXIT` on a TERM) ----
+    def test_a_terminated_loop_runs_its_exit_trap(self):
+        import glob
+        import signal
+        repo = Repo(squash=False)
+        self.addCleanup(repo.cleanup)
+        repo.scenario("sleep 25\n")
+        env = dict(os.environ)
+        for v in ("PHASEKIT_SESSION_DEADLINE", "PHASEKIT_BOUNDARY_KILL_PROBE", "PHASEKIT_SQUASH_TARGET",
+                  "PHASEKIT_WORK_BRANCH", "MAX_ITERATIONS"):
+            env.pop(v, None)
+        tmpd = tempfile.mkdtemp(prefix="pk-term-")
+        self.addCleanup(shutil.rmtree, tmpd, True)
+        env.update({"PHASEKIT_NO_UPDATE_CHECK": "1", "PHASEKIT_ITER_RETRY": "0", "STUB_DIR": str(repo.stub),
+                    "GIT_CONFIG_NOSYSTEM": "1", "GATE": "logging", "TMPDIR": tmpd,
+                    "PHASEKIT_SESSION_DEADLINE": str(int(time.time()) + 3600)})
+        env = repo.layout.env(env)
+        p = subprocess.Popen(repo.layout.loop_cmd(), cwd=repo.repo, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        stub_calls = repo.stub / "calls"
+        for _ in range(150):            # the turn has started: watchdog and completion guard forked
+            if stub_calls.exists():
+                break
+            time.sleep(0.1)
+        time.sleep(1)
+        kids = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+        self.assertTrue(kids, "the loop has children mid-turn (the watchdog, the guard, the turn)")
+        p.send_signal(signal.SIGTERM)
+        try:
+            out, _ = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            self.fail("the loop did not exit on TERM")
+        time.sleep(1)
+        alive = [k for k in kids if os.path.exists("/proc/%s" % k)
+                 and b"sleep" not in open("/proc/%s/cmdline" % k, "rb").read()]
+        for k in kids:
+            try:
+                os.kill(int(k), signal.SIGKILL)
+            except OSError:
+                pass
+        self.assertEqual(p.returncode, 143, out[-2000:])
+        self.assertFalse((repo.repo / "artifacts/logs/.loop-env").exists(), "the exit trap removes .loop-env")
+        self.assertEqual(glob.glob(os.path.join(tmpd, "phasekit-loop.*")), [], "the loop's tmp dir is removed")
+        self.assertEqual([k for k in alive if k], [], "the watchdog and the completion guard are reaped")
+
+    def test_the_forked_children_reset_term_to_the_default(self):
+        from _core_bridge import core_src
+        self.assertIn("signal.signal(signal.SIGTERM, signal.SIG_DFL)", core_src("watchdog.arm_deadline_watchdog"))
+        self.assertIn("signal.signal(signal.SIGTERM, signal.SIG_DFL)", core_src("turn.completion_guard_start"))
+
+    # -- L2: never `Infinity` ---------------------------------------------------
+    def test_an_out_of_range_number_is_never_written_as_infinity(self):
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from phasekit_core import jsonio
+        v = jsonio.loads('{"k": 1E400}')
+        with self.assertRaises(ValueError):
+            jsonio.dumps(v)
+        d = Path(tempfile.mkdtemp(prefix="pk-l2-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        f = d / "x.json"
+        f.write_text('{"keep": true}\n')
+        with self.assertRaises(ValueError):
+            jsonio.write(str(f), v)
+        self.assertEqual(f.read_text(), '{"keep": true}\n', "the file is left as it was, never truncated")
+        self.assertEqual(jsonio.dumps({"a": 1.5, "b": 1e300}), '{\n  "a": 1.5,\n  "b": 1e+300\n}')
+
+    def test_an_approval_with_an_out_of_range_number_is_left_as_written(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l2-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        art = d / "artifacts" / "phase-approval.json"
+        text = '{"phase": "p", "deferrals": [{"item": "AC#3 later", "reason": "r", "cost": 1E400}]}\n'
+        art.write_text(text)
+        r = call_core("commit.normalize_deferral_keys", str(art), cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(art.read_text(), text)
+        self.assertNotIn("Infinity", art.read_text())
+
+    # -- L3: a non-UTF-8 path prints its bytes ---------------------------------
+    def test_a_latin1_name_prints_under_a_strict_utf8_locale(self):
+        root = str(Path(__file__).resolve().parent.parent)
+        boot = ("import sys; sys.path.insert(0, %r); from phasekit_core import __main__ as m, loop; "
+                "loop.main = lambda e, r, a: (print('dirty: caf\\udce9.txt'), "
+                "sys.stderr.write('dirty: caf\\udce9.txt\\n'), 0)[2]; "
+                "sys.argv = ['x', 'e', 'r']; m.entry()" % root)
+        env = {"PATH": os.environ.get("PATH", ""), "LANG": "en_US.UTF-8", "HOME": os.environ.get("HOME", "/")}
+        r = subprocess.run(["python3", "-I", "-B", "-c", boot], capture_output=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"dirty: caf\xe9.txt\n")
+        self.assertEqual(r.stderr, b"dirty: caf\xe9.txt\n")
+
+    # -- L4: NOW at any depth ----------------------------------------------------
+    def test_now_is_filled_in_at_any_depth(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l4-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+        drv = ("import sys; sys.path.insert(0, %r); from phasekit_core import journal; from phasekit_core.ctx import S; "
+               "S.ROOT_DIR = %r; S.ARTIFACTS_DIR = %r; "
+               "journal.set_fields(top=journal.NOW, nested={'at': journal.NOW, 'list': [journal.NOW, 1]})"
+               % (str(Path(__file__).resolve().parent.parent), str(d), str(d / "artifacts")))
+        r = subprocess.run(["python3", "-c", drv], cwd=d, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads((d / "artifacts" / "boundary-state.json").read_text())
+        self.assertRegex(rec["top"], r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(rec["nested"]["at"], rec["top"])
+        self.assertEqual(rec["nested"]["list"], [rec["top"], 1])
+        del call_core
+
+    # -- L5: an unparsable artifact prints jq's parse error, not `null` ---------
+    def test_an_unparsable_artifact_prints_a_parse_error(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l5-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        bad = d / "artifacts" / "phase-blocked.json"
+        bad.write_text('{"reason": "x"} {bad')
+        r = call_core("commit.print_json_summary", str(bad), cwd=str(d))
+        self.assertEqual(r.returncode, 1, "returns False")
+        self.assertIn('"reason": "x"', r.stdout, "the values before the error are printed, as jq does")
+        self.assertNotIn("null", r.stdout)
+        self.assertRegex(r.stderr, r"jq: parse error: .* at line 1, column \d+")
+        r = call_core("commit.print_json_summary", str(bad), True, cwd=str(d))
+        self.assertEqual(r.returncode, 5, "set -e: the loop exits with jq's status")
+        bad.write_text('"a string"\n')
+        r = call_core("commit.print_json_summary", str(bad), cwd=str(d))
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "a string"))
+
+    def test_the_call_sites_keep_the_bash_control_flow(self):
+        """`|| true` at 8348/8350 (the recovery print) and inside
+        commit_pending_approval_first (called `|| rc=$?`); `set -e` everywhere
+        else in the loop body."""
+        from _core_bridge import core_src
+        self.assertNotIn("exit_on_error", core_src("commit.commit_pending_approval_first"))
+        body = core_src("loop._body")
+        self.assertEqual(body.count("exit_on_error=True"), 5)
+        self.assertIn('print_json_summary(S.art("project-complete.json"))\n', body)
+        self.assertIn("exit_on_error=True", core_src("loop._blocked_exit"))
+
+    def test_an_unparsable_approval_stops_the_loop_as_set_e_did(self):
+        repo = Repo(squash=False)
+        self.addCleanup(repo.cleanup)
+        repo.scenario("printf '{bad' > artifacts/phase-approval.json\n")
+        r = repo.run({"MAX_ITERATIONS": "1"})
+        self.assertEqual(r.returncode, 5, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn("Phase approval artifact detected:", r.stdout)
+        self.assertIn("jq: parse error:", r.stderr)
+
+    # -- L6: `deferrals: false` is silent, like null -----------------------------
+    def test_a_false_deferrals_field_is_silent_like_null(self):
+        from _core_bridge import call_core
+        d = Path(tempfile.mkdtemp(prefix="pk-l6-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts").mkdir()
+        art = d / "artifacts" / "phase-approval.json"
+        art.write_text('{"phase": "p", "deferrals": false}\n')
+        r = call_core("commit.normalize_deferral_keys", str(art), cwd=str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("WARN", r.stderr)
+        self.assertEqual(art.read_text(), '{"phase": "p", "deferrals": false}\n')
+
+
+class ReviewSession6Term(unittest.TestCase):
+    """C1 stage 4, session 6 (the second review's L1 collateral): a TERM during
+    the exit trap never raises out of main(); a TERM while a git child runs
+    waits for it (bash let its foreground child finish) and is raised after."""
+
+    def _run(self, body):
+        d = Path(tempfile.mkdtemp(prefix="pk-term6-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        root = str(Path(__file__).resolve().parent.parent)
+        drv = ("import os, signal, subprocess, sys\nsys.path.insert(0, %r)\nD = %r\n" % (root, str(d))) + body
+        return subprocess.run([sys.executable, "-c", drv], cwd=d, capture_output=True, text=True, timeout=60), d
+
+    def test_a_term_during_the_exit_trap_never_raises_out_of_main(self):
+        r, _ = self._run(
+            "from phasekit_core import loop, turn\n"
+            "loop._body = lambda first, rest: 0\n"
+            "orig = turn.completion_guard_stop\n"
+            "def stop():\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    orig()\n"
+            "turn.completion_guard_stop = stop\n"
+            "rc = loop.main(sys.path[0], D, [])\n"
+            "print('rc=%d' % rc)\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rc=0", r.stdout)
+
+    def test_a_term_while_git_runs_lets_git_finish_then_exits(self):
+        r, d = self._run(
+            "from phasekit_core import ctx\n"
+            "ctx.TERM.update(armed=True, fired=False, defer=0, pending=False)\n"
+            "signal.signal(signal.SIGTERM, ctx.on_sigterm)\n"
+            "subprocess.Popen(['bash', '-c', 'sleep 0.3; kill -TERM %d' % os.getpid()])\n"
+            "try:\n"
+            "    ctx.git('-c', 'alias.slow=!sleep 1.5; touch git-finished', 'slow', cwd=D)\n"
+            "    print('no-term')\n"
+            "except ctx.LoopTerm:\n"
+            "    print('term-after-git', os.path.exists(os.path.join(D, 'git-finished')))\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("term-after-git True", r.stdout)

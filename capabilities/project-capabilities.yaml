@@ -55,7 +55,6 @@ profiles:
       - LEARNINGS
     include_hooks:
       - deny-dangerous-commands
-      - require-verdict
       - wrapup-nudge
     include_scripts:
       - run-phase
@@ -350,16 +349,15 @@ hooks:
     required: true
     ownership: scaffold
 
-  require-verdict:
-    path: .claude/hooks/require-verdict.sh
-    required: false
-    ownership: scaffold
-    # Stop hook: refuses to let an autonomous iteration end without a verdict
-    # artifact. Answers the incident where three consecutive sessions ended
-    # their own turn while their background work was still running, committed
-    # nothing, and left a growing dirty tree. Bounded (2 blocks per iteration),
-    # inert outside the loop and on the happy path, and never satisfied by an
-    # artifact left over from a previous iteration.
+  # require-verdict (.claude/hooks/require-verdict.sh): RETIRED (C1 stage 3,
+  # design 1.1) and DROPPED (C1 stage 4, design 5.1): the Stop hook that
+  # refused to let an autonomous iteration end without a verdict artifact.
+  # The verdict is the turn's structured output; the plugin still dispatches
+  # the name to a no-op (phasekit_core/hooks.py RETIRED_HOOKS), and a
+  # project's settings that still wire the file are stripped by a migrate
+  # (scripts/phasekit-pin.py ENGINE_HOOKS) — a missing Stop-hook script is a
+  # non-blocking error, never a block. The installer fixtures that aged it
+  # use wrapup-nudge.sh.
 
   wrapup-nudge:
     path: .claude/hooks/wrapup-nudge.sh
@@ -575,6 +573,109 @@ generation:
 # re-installed *into* the scaffold; the class describes their downstream
 # behavior. (M9 §A clarification.)
 files:
+
+  # --- C1 (the core rewrite): the loop as a Python package, beside scripts/ in
+  # the engine; scripts/run-until-done.sh is its shim. Ships with the ENGINE
+  # (a pin's store copy, a checkout); C1 stage 4 (design 5.2): not installed
+  # into a vendored project (out of ALWAYS_INSTALLED_FILE_PATHS — the core
+  # refuses to run one, D-C1-2). One entry per module: the self-check
+  # classifies tracked paths exactly, it has no package glob. ---
+  phasekit_core/__init__.py:
+    ownership: scaffold
+
+  phasekit_core/__main__.py:
+    ownership: scaffold
+
+  phasekit_core/branch.py:
+    ownership: scaffold
+
+  phasekit_core/cli.py:
+    ownership: scaffold
+
+  phasekit_core/commit.py:
+    ownership: scaffold
+
+  phasekit_core/ctx.py:
+    ownership: scaffold
+
+  phasekit_core/gate.py:
+    ownership: scaffold
+
+  phasekit_core/hooks.py:
+    ownership: scaffold
+    # C1 stage 3: the hooks as one module (command guard on shfmt's AST,
+    # wrap-up nudge, the plugin's dispatcher duties and guard probe).
+
+  phasekit_core/journal.py:
+    ownership: scaffold
+
+  phasekit_core/jsonio.py:
+    ownership: scaffold
+
+  phasekit_core/landing.py:
+    ownership: scaffold
+
+  phasekit_core/learnings.py:
+    ownership: scaffold
+
+  phasekit_core/ledger.py:
+    ownership: scaffold
+
+  phasekit_core/loop.py:
+    ownership: scaffold
+
+  phasekit_core/plan.py:
+    ownership: scaffold
+
+  phasekit_core/prompt.py:
+    ownership: scaffold
+
+  phasekit_core/recover.py:
+    ownership: scaffold
+
+  phasekit_core/refusals.py:
+    ownership: scaffold
+
+  phasekit_core/runner.py:
+    ownership: scaffold
+
+  phasekit_core/turn.py:
+    ownership: scaffold
+
+  phasekit_core/verdict-schema.json:
+    ownership: scaffold
+
+  phasekit_core/watchdog.py:
+    ownership: scaffold
+
+  phasekit_core/wrapup.py:
+    ownership: scaffold
+
+  docs/c1/STAGE1.md:
+    ownership: scaffold-internal
+    # the C1 stage 1 porting record: ported/not-yet-ported, the white-box
+    # test mapping, the deviations. Engine-side only.
+
+  docs/c1/STAGE2.md:
+    ownership: scaffold-internal
+    # the C1 stage 2 porting record (the turn, the modes, the re-entries,
+    # `phasekit land`; the LAYOUT_MODULES classification). Engine-side only.
+
+  docs/c1/STAGE3A.md:
+    ownership: scaffold-internal
+    # the C1 stage 3 part A record (hooks.py on shfmt, the hook corpus, the
+    # retirements, the push-credential scrub). Engine-side only.
+
+  docs/c1/STAGE3B.md:
+    ownership: scaffold-internal
+    # the C1 stage 3 part B record (refusals, advisories, runner.py, the
+    # vendored refusal, the probe requires shfmt, the whole suite). Engine-side only.
+
+  docs/c1/STAGE4.md:
+    ownership: scaffold-internal
+    # the C1 stage 4 record (the review fixes T1-T8, G1-G5, L1-L6, the two
+    # declines, require-verdict.sh dropped, the package out of vendored installs). Engine-side only.
+
   # --- the engine outside the repository (v0.19.0): engine-only, never
   # installed into a project (a pinned project runs them from the engine
   # store; a vendored one keeps its vendored scripts) ---
@@ -611,6 +712,11 @@ files:
   plugin/agents:
     ownership: scaffold-internal
     # a link to .claude/agents: the agents have one source.
+
+  plugin/phasekit_core:
+    ownership: scaffold-internal
+    # C1 stage 3: a link to the engine's phasekit_core package — the hooks
+    # module run-hook.sh dispatches into (a plugin cache copy carries it).
 
   # --- scaffold (copied verbatim downstream) ---
   CONTINUE_PROMPT.txt:

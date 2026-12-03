@@ -26,6 +26,8 @@ import shutil
 import stat
 from pathlib import Path
 
+from _engine_files import put_core, copy_engine_files  # noqa: F401  (C1: the package with the shim)
+
 LAYOUT = os.environ.get("PHASEKIT_TEST_LAYOUT", "vendored").strip() or "vendored"
 if LAYOUT not in ("vendored", "pinned"):
     raise RuntimeError(f"PHASEKIT_TEST_LAYOUT={LAYOUT!r}: expected vendored or pinned")
@@ -50,6 +52,7 @@ LAYOUT_MODULES = (
     "test_run_until_done_v060", "test_run_until_done_v066", "test_scaffold_lock",
     "test_scaffold_reads", "test_session_resume", "test_suite_tmpdir", "test_ui_landing",
     "test_verify_in_runner", "test_wrapup_nudge_hook",
+    "test_turn_c1",
 )
 
 # The stub run-phase scripts tests write find the project the way the real one
@@ -114,13 +117,15 @@ class Layout:
 
     def put_plugin(self):
         """The engine's plugin (pinned runs pass it with --plugin-dir) and the
-        hooks and agents its links point at — the shipped bytes."""
-        for rel in ("plugin", ".claude/hooks", ".claude/agents"):
+        hooks, agents and (C1 stage 3) hooks package its links point at — the
+        shipped bytes."""
+        for rel in ("plugin", ".claude/hooks", ".claude/agents", "phasekit_core"):
             dest = self.engine / rel
             if dest.exists():
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(REPO_ROOT / rel, dest, symlinks=True)
+            shutil.copytree(REPO_ROOT / rel, dest, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     # -- placing engine files --------------------------------------------
     def path(self, rel):
@@ -139,6 +144,8 @@ class Layout:
             dest.write_text(content)
         if executable:
             os.chmod(dest, 0o755)
+        if rel == "scripts/run-until-done.sh" and src is not None:
+            put_core(self.engine, replace=True)
         return dest
 
     def remove(self, rel):
@@ -178,6 +185,7 @@ class Layout:
         env.pop("PHASEKIT_PROJECT_DIR", None)
         env.pop("PHASEKIT_ENGINE_DIR", None)
         if self.pinned:
+            require_shfmt(env)
             self.seal()
             env["PHASEKIT_PROJECT_DIR"] = str(self.repo)
         return env
@@ -203,6 +211,28 @@ class Layout:
         self.unseal()
         if self.pinned:
             shutil.rmtree(self.engine, ignore_errors=True)
+
+
+NEEDS_SHFMT = ("needs shfmt (design 5.1): a pinned run's guard probe requires the shell parser "
+               "(mvdan/sh v3.15.0) under the loop — set PHASEKIT_SHFMT=<path> or put shfmt on PATH "
+               "(the runner image and CI install it)")
+
+
+def shfmt_available(env=None):
+    """The parser the command guard would use (phasekit_core.hooks.shfmt_path)."""
+    import sys
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from phasekit_core.hooks import shfmt_path
+    return shfmt_path(env) is not None
+
+
+def require_shfmt(env=None):
+    """Skip (not fail) a pinned loop run on a host without shfmt: the guard
+    probe refuses every pinned turn there, by design (5.1)."""
+    import unittest
+    if not shfmt_available(env):
+        raise unittest.SkipTest(NEEDS_SHFMT)
 
 
 def engine_dir_for(root):

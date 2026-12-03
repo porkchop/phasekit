@@ -218,33 +218,57 @@ Semantics, relative to a standard run:
   gate downgrades the run to standard with one log line. An unknown mode word
   also runs standard and says so once.
 
-## The Stop hook, and its off switch (v0.8.0)
+## The verdict is the turn's structured output (C1; was the Stop hook, v0.8.0)
 
-`.claude/hooks/require-verdict.sh` blocks an autonomous session from ending
-its turn without a verdict artifact (`phase-approval.json`,
-`phase-update.json`, `phase-blocked.json`, `project-complete.json`, or another
-terminal signal). It exists because a session that returns a final message
-kills every background task it started and — before this hook — could walk
-away leaving green work uncommitted; three consecutive sessions did exactly
-that on 2026-08-16. On a healthy session it blocks zero times.
+A session that returns a final message kills every background task it
+started, and before v0.8.0 one could walk away leaving green work
+uncommitted (three consecutive sessions did exactly that on 2026-08-16).
+The invariant — silence is not an allowed outcome — stays; its mechanism
+moved. The Stop hook (`.claude/hooks/require-verdict.sh`) and its lever
+`PHASEKIT_STOP_BLOCK_LIMIT` are retired and the file is removed (C1; the
+contract's `retired` entries say when and why):
 
-**Operational lever: `PHASEKIT_STOP_BLOCK_LIMIT`** — how many times the hook
-may block per iteration before stepping aside (default `2`).
+- **The verdict is the turn's structured output.** `run-phase.sh` asks the
+  CLI for it (`--json-schema`, the engine's `phasekit_core/verdict-schema.json`)
+  and the loop reconciles it with the artifact on disk: both present, the
+  artifact wins (a disagreement is one stderr line, counted in the session's
+  `verdict_sources.disagree`); the artifact alone is today's behaviour; the
+  output alone is materialised as the artifact and lands.
+- **Neither, on a dirty tree:** ONE re-ask in the same conversation
+  (`--resume`) naming the moves (background work is dead; `phase-update.json`
+  is almost always right; `phase-blocked.json` is the honest exit), then
+  exit 1 as before.
+- **A project whose own settings still wire the old hook is never blocked:**
+  a missing Stop-hook script is a non-blocking error, `phasekit migrate`
+  strips the wiring, and the plugin dispatches the retired name to a no-op.
 
-- **`PHASEKIT_STOP_BLOCK_LIMIT=0` disables the behavior entirely** (the guard
-  is `blocks >= limit`, so zero steps aside on the first check). Reach for
-  this if the hook ever blocks a legitimate stop or fights the loop.
-- **The env var is the off switch — file surgery is not.** In a pinned
-  project the hook lives in the read-only engine's plugin and cannot be
-  removed per project. In a vendored project, deleting the hook file or its
-  `Stop` entry in `.claude/settings.json` silently un-deletes itself: the
-  vendored `phasekit upgrade` re-syncs missing scaffold hook registrations by
-  design (that sync is what fixes the shipped-but-unwired failure class, and
-  it is deliberately not overridable per project).
-- The hook is inert outside the autonomous loop: it exits immediately unless
-  the loop's `PHASEKIT_VERDICT_ARTIFACTS` / `PHASEKIT_ARTIFACTS_DIR` /
-  `PHASEKIT_ITER_MARKER` environment is present, so interactive sessions
-  never see it.
+## The gate inside the turn: `phasekit land` (C1)
+
+Inside a loop turn the model calls `phasekit land [--tier fast|full]` (the
+operating rules say so): the LOOP process serves the request — the same
+preparation, refusals and staging as `phasekit verify`, then the project
+gate over the tree exactly as the landing will run it — and the verb prints
+the output and exits 0 green / 1 red / 2 refused or not served / 3 a gate
+already in progress. A green land is reused by the landing (a memo hit on the
+same tree); a red one spends a breaker attempt and says `attempt N/3`.
+
+- **Report-only while the model is alive (design 5.2).** The model may still
+  be writing while a served gate runs, so its footprint is REPORTED and never
+  restored, a tree that changed during the gate is neither judged nor
+  memoised (the landing's own gate judges it), it writes no `gate_pending`
+  journal entry and never sets the wrap-up's red latch. A red land that spends
+  the last attempt is blocked by the loop when the turn ends, never mid-turn.
+  The landing's gate (no model alive) keeps the footprint rule: restore, red,
+  and the settle after a kill.
+- **Pass the Bash tool an explicit timeout.** The tool's default (120000 ms)
+  ends the call while the gate still runs; the container sets
+  `BASH_MAX_TIMEOUT_MS` to the full tier's ceiling (25 % of the session's
+  bound when that is over 600 s) and the call should ask for it.
+- **Tallied apart:** the session's `phasekit-memo:` line carries `land_hits` /
+  `land_misses` beside the loop's own `loop_hits` / `loop_misses`, and a served
+  gate's duration is an `l_<tier>` cost-ledger sample, never `g_<tier>`.
+- Outside a turn `phasekit land` is refused (only `phasekit land --in-runner`,
+  the recovery-only landing in the runner image, is offered there).
 
 ## Branch-per-iteration + squash-to-target (v0.14.0)
 

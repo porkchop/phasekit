@@ -125,21 +125,25 @@ class RunPhaseSplit(unittest.TestCase):
     def _flag(argv, flag):
         return argv[argv.index(flag) + 1]
 
+    def _rules(self, argv):
+        """C1 (design §4.1): the rules ride as a FILE, --append-system-prompt-file."""
+        return Path(self._flag(argv, "--append-system-prompt-file")).read_text()
+
     def test_orientation_is_the_prompt_and_rules_the_system_prompt(self):
         argv = self.run_phase(PROMPT)
         idx, lines = _split(PROMPT.read_text())
         orientation = "\n".join(lines[:idx[0]])
         rules = "\n".join(lines[idx[0] + 1:])
         self.assertEqual(self._flag(argv, "-p").rstrip("\n"), orientation.rstrip("\n"))
-        self.assertEqual(self._flag(argv, "--append-system-prompt").rstrip("\n"), rules.rstrip("\n"))
+        self.assertEqual(self._rules(argv).rstrip("\n"), rules.rstrip("\n"))
         self.assertNotIn(MARKER, self._flag(argv, "-p"))
-        self.assertNotIn(MARKER, self._flag(argv, "--append-system-prompt"))
+        self.assertNotIn(MARKER, self._rules(argv))
 
     def test_the_clock_joins_the_prompt_never_the_rules(self):
         deadline = str(int(time.time()) + 1800)
         argv = self.run_phase(PROMPT, PHASEKIT_SESSION_DEADLINE=deadline)
         self.assertIn("Session clock:", self._flag(argv, "-p"))
-        self.assertNotIn("Session clock:", self._flag(argv, "--append-system-prompt"))
+        self.assertNotIn("Session clock:", self._rules(argv))
 
     def test_the_phase_bound_line_joins_the_prompt_with_the_counts(self):
         # v0.32.0 (audit B9): the loop exports the counts; run-phase.sh says them.
@@ -150,7 +154,7 @@ class RunPhaseSplit(unittest.TestCase):
         self.assertIn("Phase bound: phase-593 has 7 partial commit(s) over 2 earlier session(s)", prompt)
         self.assertIn("bounds 8 partials / 4 sessions", prompt)
         self.assertIn('"replan"', prompt)
-        self.assertNotIn("Phase bound: phase-593", self._flag(argv, "--append-system-prompt"))
+        self.assertNotIn("Phase bound: phase-593", self._rules(argv))
         argv = self.run_phase(PROMPT)
         self.assertNotIn("Phase bound: ", self._flag(argv, "-p") + "\n", "no counts, no line (standalone)")
 
@@ -189,6 +193,7 @@ class RunPhaseSplit(unittest.TestCase):
         custom.write_text("Do the thing.\nThen stop.\n")
         argv = self.run_phase(custom)
         self.assertEqual(self._flag(argv, "-p"), "Do the thing.\nThen stop.")
+        self.assertNotIn("--append-system-prompt-file", argv)
         self.assertNotIn("--append-system-prompt", argv)
 
 
@@ -222,6 +227,9 @@ class GuardProbeOnce(unittest.TestCase):
         (self.plugin / ".claude-plugin" / "plugin.json").write_text("{}\n")
         for h in ("deny-dangerous-commands", "require-verdict", "wrapup-nudge"):
             (self.plugin / "hooks" / "scripts" / f"{h}.sh").write_text("#!/bin/sh\nexit 0\n")
+        # C1 stage 3: the hooks module the plugin dispatches into
+        (self.plugin / "phasekit_core").mkdir()
+        (self.plugin / "phasekit_core" / "hooks.py").write_text("# hooks\n")
         self.logs = self.tmp / "logs"; self.logs.mkdir()
         self.bin = self.tmp / "bin"; self.bin.mkdir()
         (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
@@ -260,8 +268,8 @@ class GuardProbeOnce(unittest.TestCase):
         self.assertEqual(self.probes(), 2)
         self.run_once()
         self.assertEqual(self.probes(), 2)
-        hook = self.plugin / "hooks" / "scripts" / "wrapup-nudge.sh"
-        hook.write_text("#!/bin/sh\n# changed\nexit 0\n")
+        hook = self.plugin / "phasekit_core" / "hooks.py"      # C1 stage 3: the module, not a script
+        hook.write_text("# hooks, changed\n")
         self.run_once()
         self.assertEqual(self.probes(), 3)
         cli = self.bin / "claude"
@@ -293,8 +301,10 @@ class GuardProbeOnce(unittest.TestCase):
                  and not ln.strip().startswith("#")]
         self.assertEqual(len(calls), 1, calls)
         key = _extract(RUN_PHASE, "guard_probe_key")
+        # C1 stage 3: the plugin runs one hooks module (the per-hook scripts are
+        # a vendored project's wiring; the Stop hook is retired).
         for name in ("hooks/hooks.json", "hooks/run-hook.sh", ".claude-plugin/plugin.json",
-                     "deny-dangerous-commands", "require-verdict", "wrapup-nudge"):
+                     "phasekit_core/hooks.py"):
             self.assertIn(name, key, name)
 
     def test_the_marker_lives_in_the_logs_dir(self):
@@ -305,7 +315,12 @@ class GuardProbeOnce(unittest.TestCase):
 
 class DocsSizeAdvisory(unittest.TestCase):
     def run_advisory(self, root: Path, **env):
-        script = (f'ROOT_DIR="{root}"\n' + _extract(LOOP, "docs_size_advisory") + "\ndocs_size_advisory")
+        # C1 stage 2: the ported loop.docs_size_advisory, through the bridge
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _core_bridge import bash_prelude
+        script = (f'ROOT_DIR="{root}"\n' + bash_prelude({"docs_size_advisory": "loop.docs_size_advisory"})
+                  + "\ndocs_size_advisory")
         e = {k: v for k, v in os.environ.items() if not k.startswith("PHASEKIT_")}
         e.update(env)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e)

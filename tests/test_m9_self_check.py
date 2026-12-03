@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
+from _engine_files import put_core
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "enrich-project.py"
@@ -84,6 +85,7 @@ class NegativeControl(unittest.TestCase):
             # Copy the real script under test.
             shutil.copy2(SCRIPT_PATH, tmp_root / "scripts" / "enrich-project.py")
             shutil.copy2(LAUNCH_PATH, tmp_root / "scripts" / "phasekit-launch.py")
+            put_core(tmp_root)  # C1: the installer loads its runner harness from the package
 
             # Minimal manifest: classifies only `classified.md`.
             (tmp_root / "capabilities" / "project-capabilities.yaml").write_text(
@@ -150,6 +152,7 @@ class IgnoreConstraintEnforced(unittest.TestCase):
 
             shutil.copy2(SCRIPT_PATH, tmp_root / "scripts" / "enrich-project.py")
             shutil.copy2(LAUNCH_PATH, tmp_root / "scripts" / "phasekit-launch.py")
+            put_core(tmp_root)  # C1: the installer loads its runner harness from the package
 
             # Manifest with a forbidden ignore glob (`docs/**`) and a single
             # tracked doc that the glob would match.

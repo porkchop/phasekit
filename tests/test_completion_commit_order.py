@@ -22,24 +22,33 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO_ROOT, "scripts", "run-until-done.sh")
 
 
+def _core():
+    """C1 stage 3B: the ported loop's bridge (tests/_core_bridge.py)."""
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _core_bridge
+    return _core_bridge
+
+
 class CompletionCommitOrderTest(unittest.TestCase):
-    def setUp(self) -> None:
-        with open(SCRIPT) as f:
-            self.text = f.read()
+    # C1 stage 3B: the ordering lives in phasekit_core (commit, landing, loop);
+    # the same load-bearing facts are pinned on the ported functions' source.
 
     def test_parses(self) -> None:
         r = subprocess.run(["bash", "-n", SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_helper_exists_and_is_gated_on_never_landed(self) -> None:
-        self.assertIn("commit_pending_approval_first() {", self.text)
-        body = self.text.split("commit_pending_approval_first() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('artifact_never_landed "$ARTIFACTS_DIR/phase-approval.json"', body)
-        self.assertIn("commit_from_artifact", body)
+        core = _core()
+        self.assertIn("def commit_pending_approval_first(", core.core_src("commit."))
+        body = core.core_src("commit.commit_pending_approval_first")
+        gate = body.index('if not recover.artifact_never_landed(S.art("phase-approval.json")):')
+        self.assertLess(gate, body.index("commit_from_artifact("))
         # v0.12.3: the helper RETURNS the commit rc (callers decide) and never
         # exits on its own.
-        self.assertIn('return "$acrc"', body)
-        self.assertNotIn("exit ", body)
+        self.assertIn('return commit_from_artifact(S.art("phase-approval.json")', body)
+        for exit_form in ("LoopExit", "sys.exit", "raise "):
+            self.assertNotIn(exit_form, body)
 
     def test_the_in_loop_site_requires_freshness_and_short_circuits_red(self) -> None:
         """v0.12.3 review MAJOR: a STALE approval at the in-loop gate must NOT
@@ -50,31 +59,37 @@ class CompletionCommitOrderTest(unittest.TestCase):
         land_boundary as any_age=0; inside the sequence a stale approval is
         left to the completion sweep (step 2 declines, step 3 carries it) and
         a red rc from step 2 returns before step 3 is attempted."""
-        in_loop_region = self.text.split("Final-commit gate.")[1][:2600]
+        core = _core()
+        body = core.core_src("loop._body")
+        in_loop_region = body[body.index("if landing.completion_record_claims():"):][:4000]
         self.assertIn(
-            'artifact_written_this_iteration "$ARTIFACTS_DIR/phase-approval.json"',
+            'approval_fresh = 1 if (landing.artifact_written_this_iteration(ap) '
+            'or S.PENDING_COMMIT_RETRY == "phase-approval") else 0',
             in_loop_region,
         )
-        self.assertIn('"$PENDING_COMMIT_RETRY" == "phase-approval"', in_loop_region)
-        self.assertIn('land_boundary 1 completion "$approval_fresh"', in_loop_region)
+        self.assertIn('crc = landing.land_boundary(1, "completion", approval_fresh)', in_loop_region)
         # Inside the sequence: a stale approval never commits on its own, and
         # any non-zero, non-2 rc stops the walk before the next step's action.
-        do_fn = self.text.split("boundary_do() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('[[ "$any_age" != 1 ]]', do_fn)
-        self.assertIn("BOUNDARY_APPROVAL_RIDES_COMPLETION=1", do_fn)
-        land_fn = self.text.split("\n_land_boundary() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('*) COMPLETION_COMMIT_IN_PROGRESS="$prior_ccip"', land_fn)
-        self.assertIn('return "$rc" ;;', land_fn)
+        do_fn = core.core_src("landing.boundary_do")
+        self.assertIn('str(any_age) != "1"', do_fn)
+        self.assertIn("S.BOUNDARY_APPROVAL_RIDES_COMPLETION = 1", do_fn)
+        land_fn = core.core_src("landing._land_boundary")
+        red = land_fn[land_fn.index("elif rc == 2:"):]
+        red = red[:red.index("return rc") + len("return rc")]
+        self.assertIn("S.COMPLETION_COMMIT_IN_PROGRESS = prior", red)
 
     def test_the_stranded_site_is_any_age_on_purpose(self) -> None:
         """Re-aimed for v0.14.5: the stranded-at-start site calls land_boundary
-        with any_age=1 (the pairing argument is kept verbatim beside it), so
-        step 2 commits the approval under its own message whatever its age."""
-        stranded_region = self.text.split(
-            "# --- Boundary recovery at loop start (v0.14.5)"
-        )[1][:6000]
-        self.assertIn('land_boundary "$recover_from" stranded 1', stranded_region)
-        self.assertIn("pairing them", stranded_region)
+        with any_age=1, so step 2 commits the approval under its own message
+        whatever its age."""
+        body = _core().core_src("loop._body")
+        self.assertIn('crc = landing.land_boundary(recover_from, "stranded", 1)', body)
+
+    def test_the_stranded_site_keeps_its_pairing_rationale(self) -> None:
+        """The pairing argument is kept verbatim beside the any-age call."""
+        body = _core().core_src("loop._body")
+        site = body.index('crc = landing.land_boundary(recover_from, "stranded", 1)')
+        self.assertIn("pairing them", body[max(0, site - 800):site])
 
     def test_the_helper_runs_before_both_completion_commit_sites(self) -> None:
         """The completion-record commit has the helper call above it — the
@@ -86,28 +101,33 @@ class CompletionCommitOrderTest(unittest.TestCase):
         through land_boundary."""
         import re
 
+        core = _core()
         completion_msg = (
             "chore(workflow): final session work + project completion record"
         )
-        sites = [m.start() for m in re.finditer(re.escape(completion_msg), self.text)]
+        sites = [(name, m.start()) for name, text in core.core_texts().items()
+                 for m in re.finditer(re.escape(completion_msg), text)]
         self.assertEqual(
-            len(sites), 1,
+            [s[0] for s in sites], ["landing.py"],
             "one completion commit site expected (boundary_do step 3); a second "
             "site bypasses the sequence and this test must be extended",
         )
-        do_fn_start = self.text.find("boundary_do() {")
-        do_fn = self.text[do_fn_start:self.text.find("\n}", do_fn_start)]
-        self.assertLess(do_fn_start, sites[0])
-        # Indented BARE-call form only (v0.12.3 review nit): a commented-out
-        # line would satisfy a plain substring search.
-        call_re = re.compile(r"\n\s+commit_pending_approval_first(\s*\|\| \S+)?\s*\n")
+        do_fn = core.core_src("landing.boundary_do")
+        self.assertIn(completion_msg, do_fn)
+        # Code-line BARE-call form only: a commented-out line would satisfy a
+        # plain substring search.
+        call_re = re.compile(r"\n\s+return commit\.commit_pending_approval_first\(\)\s*\n")
         helper_calls = [m.start() for m in call_re.finditer(do_fn)]
         self.assertEqual(len(helper_calls), 1, "step 2 calls the helper exactly once")
-        self.assertLess(do_fn_start + helper_calls[0], sites[0],
+        self.assertLess(do_fn.index("if step == 2:"), helper_calls[0])
+        self.assertLess(helper_calls[0], do_fn.index("if step == 3:"))
+        self.assertLess(helper_calls[0], do_fn.index(completion_msg),
                         "step 2 (the helper) precedes step 3 (the completion commit)")
         # and the walk itself is ascending: step N's action runs before N+1's.
-        land_fn = self.text.split("\n_land_boundary() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("for (( step=1; step<=BOUNDARY_STEP_RESTED; step++ )); do", land_fn)
+        land_fn = core.core_src("landing._land_boundary")
+        self.assertIn("for step in range(1, BOUNDARY_STEP_RESTED + 1):", land_fn)
+        self.assertLess(land_fn.index("for step in range(1, BOUNDARY_STEP_RESTED + 1):"),
+                        land_fn.index("rc = boundary_do(step, context, any_age)"))
 
 
 class DoctrineDocPins(unittest.TestCase):

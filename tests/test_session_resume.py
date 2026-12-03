@@ -191,7 +191,7 @@ class LoopResumesBySessionId(_FakeClaude, LoopHarness):
                     "  2) " + UPDATE + " ;;\n"
                     "esac\n")
         r = self.run_loop(scenario, env={"MAX_ITERATIONS": "1"})
-        self.assertIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertEqual(self.fake_calls(), 2)
         self.assertIn("without writing a verdict artifact", self.prompt(2))
         self.assertEqual(self.flag(2, "--resume"), self.flag(1, "--session-id"))

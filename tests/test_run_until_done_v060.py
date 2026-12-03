@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
 from _layout import STUB_ROOT_LINE, Layout, mark_pinned
 
@@ -49,19 +50,70 @@ VERIFY_BAD_FILE = (
 )
 
 
+def _core_text() -> str:
+    """C1 stage 2: the loop is the shim + phasekit_core; name pins read both."""
+    loop = Path(LOOP_SCRIPT)
+    parts = [loop.read_text()]
+    core = loop.parent.parent / "phasekit_core"
+    parts += [p.read_text() for p in sorted(core.glob("*.py"))]
+    return "\n".join(parts)
+
+
+def _core():
+    """C1 stage 3B: the ported loop's bridge (tests/_core_bridge.py)."""
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _core_bridge
+    return _core_bridge
+
+
+def _scratch_repo(test: unittest.TestCase) -> str:
+    """A throwaway git repo with an artifacts/ dir, for one ported function."""
+    root = tempfile.mkdtemp(prefix="pk-v060-core-")
+    test.addCleanup(shutil.rmtree, root, True)
+    os.makedirs(os.path.join(root, "artifacts", "logs"))
+    for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t"),
+                 ("config", "user.name", "t"), ("commit", "-q", "--allow-empty", "-m", "initial")):
+        subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
+    return root
+
+
 class LoopStructuralTest(unittest.TestCase):
     def setUp(self) -> None:
-        with open(LOOP_SCRIPT) as f:
-            self.text = f.read()
+        self.text = _core_text()
 
     def test_parses(self) -> None:
         r = subprocess.run(["bash", "-n", LOOP_SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_atomicity_marker_gates_approval_commits(self) -> None:
-        self.assertIn('-nt "$ITER_START_MARKER"', self.text)
-        self.assertIn("artifact_written_this_iteration", self.text)
-        self.assertIn("PENDING_COMMIT_RETRY", self.text)
+        # C1 stage 3B: the `-nt "$ITER_START_MARKER"` test is
+        # landing.artifact_written_this_iteration — driven on real mtimes —
+        # and it (or the pending retry) is what gates the approval commit.
+        core = _core()
+        root = _scratch_repo(self)
+        marker = os.path.join(root, "iter-marker")
+        ap = os.path.join(root, "artifacts", "phase-approval.json")
+        Path(marker).write_text("")
+        Path(ap).write_text("{}\n")
+        now = time.time()
+
+        def fresh() -> int:
+            return core.call_core("landing.artifact_written_this_iteration", ap, cwd=root,
+                                  state={"ITER_START_MARKER": marker}).returncode
+
+        os.utime(ap, (now - 100, now - 100))
+        os.utime(marker, (now, now))
+        self.assertEqual(fresh(), 1, "an approval older than the iteration marker is stale")
+        os.utime(ap, (now + 5, now + 5))
+        self.assertEqual(fresh(), 0, "an approval written after the marker is this iteration's")
+        os.unlink(ap)
+        self.assertEqual(fresh(), 1, "no approval, nothing fresh")
+        body = core.core_src("loop._body")
+        site = body[body.index('out("Phase approval artifact detected:")') - 300:]
+        self.assertIn('retry_pending = S.PENDING_COMMIT_RETRY == "phase-approval" and os.path.isfile(ap)', site)
+        self.assertIn("if landing.artifact_written_this_iteration(ap) or retry_pending:", site)
+        self.assertIn('S.PENDING_COMMIT_RETRY = "phase-approval" if crc == 1 else ""', site)
 
     def test_wrapup_sentinel(self) -> None:
         self.assertIn("wrapup-requested", self.text)
@@ -69,28 +121,76 @@ class LoopStructuralTest(unittest.TestCase):
         self.assertIn("PHASEKIT_WRAPUP_SENTINEL", self.text)
 
     def test_light_mode_pins(self) -> None:
-        self.assertIn("PHASEKIT_ITERATION_MODE", self.text)
-        self.assertIn("light-escalation.json", self.text)
-        self.assertIn("light_verify_configured", self.text)
-        # Eligibility rejects the stub sentinel (quoted pattern, not a live line).
-        self.assertIn("PHASEKIT_VERIFY_CONFIGURED=0' ", self.text)
-        # Model split: review pass drops ANTHROPIC_MODEL for the CLI default.
-        self.assertIn('ANTHROPIC_MODEL=""', self.text)
+        # C1 stage 3B: the same facts against phasekit_core.
+        core = _core()
+        self.assertIn('os.environ.get("PHASEKIT_ITERATION_MODE", "")', core.core_src("loop.main"))
+        # Eligibility rejects the stub sentinel: light_verify_configured, driven.
+        root = _scratch_repo(self)
+        verify = os.path.join(root, "scripts", "phasekit-verify.sh")
+        env = {"PHASEKIT_VERIFY_CMD": ""}
+
+        def configured(**extra) -> int:
+            return core.call_core("prompt.light_verify_configured", cwd=root,
+                                  env=dict(env, **extra)).returncode
+
+        self.assertEqual(configured(), 1, "no verify script: not eligible")
+        os.makedirs(os.path.dirname(verify))
+        Path(verify).write_text(VERIFY_STUB)
+        self.assertEqual(configured(), 1, "the stub sentinel is not a configured verify")
+        Path(verify).write_text(VERIFY_OK)
+        self.assertEqual(configured(), 0)
+        os.unlink(verify)
+        self.assertEqual(configured(PHASEKIT_VERIFY_CMD="true"), 0, "an explicit verify command counts")
+        # The escalation record: light-escalation.json, written by the one writer.
+        r = core.call_core("prompt.write_light_escalation", "scope", "why", 3, cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import json
+        rec = json.loads(Path(root, "artifacts", "light-escalation.json").read_text())
+        self.assertIs(rec["light_escalation"], True)
+        self.assertEqual((rec["trigger"], rec["iterations_used"]), ("scope", 3))
+        # Model split: the review pass runs with ANTHROPIC_MODEL emptied (the
+        # CLI default) and the operator's value restored after it.
+        review = core.core_src("prompt.run_light_final_review")
+        self.assertLess(review.index('os.environ["ANTHROPIC_MODEL"] = ""'),
+                        review.index('rrc = run_turn(review_prompt, "new", "light-review", 0)'))
+        self.assertIn('os.environ["ANTHROPIC_MODEL"] = saved', review)
         # The stub sentinel must never appear at line start here — it would
         # confuse greps aimed at verify scripts (stub-reseed machinery).
         for line in self.text.splitlines():
             self.assertFalse(line.startswith("PHASEKIT_VERIFY_CONFIGURED=0"))
 
+    def _cleanup(self, *names: str) -> str:
+        """Run loop.cleanup_artifacts over the named artifacts; the survivors."""
+        core = _core()
+        root = _scratch_repo(self)
+        for n in names:
+            Path(root, "artifacts", n).write_text("{}\n")
+        r = core.call_core("loop.cleanup_artifacts", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return root
+
     def test_light_escalation_is_transient(self) -> None:
         # cleanup_artifacts must clear a stale escalation record on re-runs.
-        cleanup = self.text.split("cleanup_artifacts() {", 1)[1].split("}", 1)[0]
-        self.assertIn("light-escalation.json", cleanup)
+        root = self._cleanup("light-escalation.json")
+        self.assertFalse(Path(root, "artifacts", "light-escalation.json").exists())
 
     def test_deadline_pacing_pins(self) -> None:
-        self.assertIn("PHASEKIT_SESSION_DEADLINE", self.text)
-        self.assertIn("deadline pacing: not starting iteration", self.text)
-        # 1.2x average pass duration, integer arithmetic.
-        self.assertIn("pass_elapsed_total * 12 / (passes_done * 10)", self.text)
+        core = _core()
+        body = core.core_src("loop._body")
+        self.assertIn('os.environ.get("PHASEKIT_SESSION_DEADLINE", "")', body)
+        self.assertIn("deadline pacing: not starting iteration", body)
+        self.assertIn("threshold = pacing_threshold(pacing_floor, pass_elapsed_total, passes_done,", body)
+        # 1.2x average pass duration, integer arithmetic — driven.
+        root = _scratch_repo(self)
+
+        def threshold(*args) -> str:
+            return core.result_of(core.call_core("loop.pacing_threshold", *args, cwd=root,
+                                                 state={"print_result": 1}))
+
+        self.assertEqual(threshold(180, 1000, 2, ""), "600")   # 1000*12 // 20
+        self.assertEqual(threshold(180, 1001, 3, ""), "400")   # integer: 12012 // 30
+        self.assertEqual(threshold(180, 100, 1, ""), "180")    # the floor wins
+        self.assertEqual(threshold(180, 0, 0, "900"), "180")   # no pass yet: the P90 waits
 
     def test_stranded_recovery_pins(self) -> None:
         # v0.6.3: a stranded (written-but-never-committed) approval/completion
@@ -104,21 +204,27 @@ class LoopStructuralTest(unittest.TestCase):
     def test_verify_budget_advisory_pins(self) -> None:
         # v0.6.4: fail-open budget advisory — tunable ceiling, fires once per
         # session after 2+ over-budget runs, points at the doctrine.
-        self.assertIn("PHASEKIT_VERIFY_BUDGET_SECONDS", self.text)
-        self.assertIn("ADVISORY: verify exceeded its budget", self.text)
-        self.assertIn("'Verify budget' for the fast/slow split", self.text)
-        self.assertIn("VERIFY_OVER_BUDGET_RUNS >= 2 && VERIFY_BUDGET_ADVISED == 0",
-                      self.text)
+        core = _core()
+        main = core.core_src("loop.main")
+        self.assertIn('os.environ.get("PHASEKIT_VERIFY_BUDGET_SECONDS", "") or "60"', main)
+        self.assertIn("S.VERIFY_BUDGET_SECONDS = int(v) if v.isdigit() else 60", main)
+        gate = core.core_src("gate.run_verify_gate")
+        self.assertIn("ADVISORY: verify exceeded its budget", gate)
+        self.assertIn("'Verify budget' for the fast/slow split", gate)
+        self.assertIn("if S.VERIFY_OVER_BUDGET_RUNS >= 2 and S.VERIFY_BUDGET_ADVISED == 0:", gate)
+        advise = gate.index("if S.VERIFY_OVER_BUDGET_RUNS >= 2 and S.VERIFY_BUDGET_ADVISED == 0:")
+        self.assertIn("S.VERIFY_BUDGET_ADVISED = 1", gate[advise:advise + 200], "once per session")
 
     def test_session_handoff_pins(self) -> None:
-        self.assertIn("write_session_handoff", self.text)
-        self.assertIn("session-handoff.json", self.text)
-        # cleanup_artifacts must NOT delete the baton (comment lines aside).
-        cleanup = self.text.split("cleanup_artifacts() {", 1)[1].split("}", 1)[0]
-        rm_lines = [ln for ln in cleanup.splitlines()
-                    if "ARTIFACTS_DIR/" in ln and not ln.strip().startswith("#")]
-        self.assertTrue(rm_lines)
-        self.assertFalse(any("session-handoff.json" in ln for ln in rm_lines))
+        core = _core()
+        self.assertIn('S.art("session-handoff.json")', core.core_src("wrapup.write_session_handoff"))
+        self.assertIn("write_session_handoff(", core.core_src("wrapup.wrapup_commit"))
+        # cleanup_artifacts must NOT delete the baton — driven beside the
+        # per-iteration records it does clear.
+        root = self._cleanup("session-handoff.json", "phase-update.json", "phase-blocked.json")
+        self.assertTrue(Path(root, "artifacts", "session-handoff.json").exists())
+        self.assertFalse(Path(root, "artifacts", "phase-update.json").exists())
+        self.assertFalse(Path(root, "artifacts", "phase-blocked.json").exists())
 
 
 class ContinuePromptStructuralTest(unittest.TestCase):
@@ -939,32 +1045,40 @@ class LoopV064FunctionalTest(LoopHarness):
 
 class LoopV065StructuralTest(unittest.TestCase):
     def setUp(self) -> None:
-        with open(LOOP_SCRIPT) as f:
-            self.text = f.read()
+        self.text = _core_text()
 
     def test_transient_family_pins(self) -> None:
-        self.assertIn("TRANSIENT_SIGNALS=(", self.text)
-        self.assertIn("HIDDEN_TRANSIENTS=(", self.text)
-        self.assertIn("unstage_transient_adds", self.text)
-        self.assertIn("heal_tracked_transients", self.text)
-        family = self.text.split("TRANSIENT_SIGNALS=(", 1)[1].split(")", 1)[0]
+        # C1 stage 3B: the two arrays are ctx.TRANSIENT_SIGNALS /
+        # ctx.HIDDEN_TRANSIENTS; the hiding is driven through
+        # commit.ensure_transients_excluded.
+        core = _core()
+        from phasekit_core import ctx
+        self.assertIn("def unstage_transient_adds", core.core_src("commit."))
+        self.assertIn("commit.heal_tracked_transients()", core.core_src("loop._body"))
+        family = ctx.TRANSIENT_SIGNALS
         for sig in ("phase-blocked.json", "phase-verify-failed.json",
                     "spec-change.json", "scope-warning.json",
                     "scope-refusal.json", "light-escalation.json"):
             self.assertIn(sig, family)
         # Visible-on-purpose pair must NOT be status-hidden.
-        hidden = self.text.split("HIDDEN_TRANSIENTS=(", 1)[1].split(")", 1)[0]
+        hidden = ctx.HIDDEN_TRANSIENTS
         self.assertNotIn("phase-blocked.json", hidden)
         self.assertNotIn("phase-verify-failed.json", hidden)
         self.assertIn("spec-change.json", hidden)
+        root = _scratch_repo(self)
+        r = core.call_core("commit.ensure_transients_excluded", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        exclude = Path(root, ".git", "info", "exclude").read_text().splitlines()
+        self.assertIn("artifacts/spec-change.json", exclude)
+        self.assertNotIn("artifacts/phase-blocked.json", exclude)
+        self.assertNotIn("artifacts/phase-verify-failed.json", exclude)
 
     def test_both_commit_paths_unstage_transients(self) -> None:
-        commit_fn = self.text.split("\n_commit_from_artifact() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("stage_landing_tree", commit_fn)  # v0.18.0: the one staging step
-        stage_fn = self.text.split("stage_landing_tree() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("unstage_transient_adds", stage_fn)
-        wrapup_fn = self.text.split("wrapup_commit() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("unstage_transient_adds", wrapup_fn)
+        core = _core()
+        commit_fn = core.core_src("commit._commit_from_artifact")
+        self.assertIn("stage_landing_tree(", commit_fn)  # v0.18.0: the one staging step
+        self.assertIn("unstage_transient_adds()", core.core_src("commit.stage_landing_tree"))
+        self.assertIn("commit.unstage_transient_adds()", core.core_src("wrapup.wrapup_commit"))
 
 
 class LoopV065FunctionalTest(LoopHarness):

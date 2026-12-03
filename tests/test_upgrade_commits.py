@@ -50,7 +50,7 @@ class UpgradeFixture(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "base")
         # Age the project: drop a scaffold file so the upgrade reinstalls it.
-        (self.project / ".claude" / "hooks" / "require-verdict.sh").unlink()
+        (self.project / ".claude" / "hooks" / "wrapup-nudge.sh").unlink()
         self.git("add", "-A")
         self.git("commit", "-qm", "aged")
 
@@ -91,7 +91,7 @@ class CommitsItsOwnWork(UpgradeFixture):
 
     def test_the_reinstalled_file_is_in_the_commit(self):
         self.upgrade()
-        self.assertIn(".claude/hooks/require-verdict.sh", self.head_files())
+        self.assertIn(".claude/hooks/wrapup-nudge.sh", self.head_files())
 
     def test_the_manifest_is_committed_when_it_changes(self):
         """Not asserted unconditionally: a re-upgrade at the same scaffold
@@ -166,7 +166,7 @@ class OptOutAndFailSafe(UpgradeFixture):
                  "XDG_STATE_HOME": str(self.tmp / "state")})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("no git identity", r.stderr)
-        self.assertTrue((self.project / ".claude" / "hooks" / "require-verdict.sh").is_file())
+        self.assertTrue((self.project / ".claude" / "hooks" / "wrapup-nudge.sh").is_file())
         pending = self.tmp / "state" / "phasekit" / "upgrade-pending"
         self.assertEqual(list(pending.iterdir()) if pending.exists() else [], [],
                          "a missing identity must settle the upgrade, not leave it pending")
@@ -181,7 +181,7 @@ class OptOutAndFailSafe(UpgradeFixture):
         shutil.rmtree(self.project / ".git")
         r = self.upgrade()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue((self.project / ".claude" / "hooks" / "require-verdict.sh").is_file())
+        self.assertTrue((self.project / ".claude" / "hooks" / "wrapup-nudge.sh").is_file())
 
 
 class PushesWhenThereIsSomewhereToPush(UpgradeFixture):
@@ -238,7 +238,7 @@ class TimestampsAreNotChurn(UpgradeFixture):
         thing that would move is its stamp, and the timestamps-only guard
         correctly declines to write at all — that is the guard doing its job,
         not a missed stamp.)"""
-        hook = ".claude/hooks/require-verdict.sh"
+        hook = ".claude/hooks/wrapup-nudge.sh"
         mpath = self.project / ".scaffold" / "manifest.json"
         before = self.manifest()
         before["files"] = [f for f in before["files"] if f["path"] != hook]

@@ -111,33 +111,36 @@ jq -n '{phase: "phase-1", approved: true, final_phase: true, summary: "last",
 class TheOrderingIsOneDefinition(unittest.TestCase):
     """The order is one jq definition the writers share, and it changes order only."""
 
-    def _defs(self):
-        r = subprocess.run(["bash", "-c", f'eval "$(sed -n "/^_completion_key_order_jq() {{/,/^}}/p" "{LOOP}")"; '
-                           "_completion_key_order_jq"], capture_output=True, text=True, check=True)
-        return r.stdout
+    # C1 stage 2: the one definition is phasekit_core.commit.completion_key_order
+    # (the jq `completion_key_order` def, ported); the records are written by
+    # jsonio, byte-compatible with jq's pretty output.
+    @staticmethod
+    def _core():
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from phasekit_core import commit, jsonio, landing
+        return commit, jsonio, landing
 
     def test_values_and_keys_are_unchanged_and_nested_objects_keep_their_order(self):
+        commit, jsonio, _ = self._core()
         rec = {"deferrals": [{"z": 1, "a": 2}], "plan_paths": {"z": 1, "a": 2}, "done": True,
                "summary": "s", "iteration": None, "base": "abc", "ts": 3}
-        r = subprocess.run(["jq", self._defs() + " completion_key_order"], input=json.dumps(rec),
-                           capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(r.stdout), rec)
-        self.assertEqual(ordered_keys(r.stdout),
+        out = jsonio.dumps(commit.completion_key_order(json.loads(json.dumps(rec))))
+        self.assertEqual(json.loads(out), rec)
+        self.assertEqual(ordered_keys(out),
                          ["iteration", "done", "summary", "base", "ts", "deferrals", "plan_paths"])
-        self.assertIn('"z": 1,\n      "a": 2', r.stdout, "inside a value nothing moves")
+        self.assertIn('"z": 1,\n      "a": 2', out, "inside a value nothing moves")
 
     def test_a_record_without_iteration_gains_no_key(self):
-        r = subprocess.run(["jq", "-c", self._defs() + " completion_key_order"],
-                           input='{"deferrals": [], "done": true}', capture_output=True, text=True, check=True)
-        self.assertEqual(r.stdout.strip(), '{"done":true,"deferrals":[]}')
+        commit, jsonio, _ = self._core()
+        out = jsonio.dumps_c(commit.completion_key_order({"deferrals": [], "done": True}))
+        self.assertEqual(out.strip(), '{"done":true,"deferrals":[]}')
 
     def test_every_writer_of_the_record_applies_it(self):
-        src = LOOP.read_text()
-        # the shared rewrite (stamp, keys, ledger, plan_paths) and the synthesizer
-        body = src.split("_rewrite_json_keeping_mtime() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("completion_key_order", body)
-        synth = src.split("_boundary_synthesize_completion() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("completion_key_order", synth)
+        import inspect
+        commit, _, landing = self._core()
+        self.assertIn("completion_key_order", inspect.getsource(commit.rewrite_json_keeping_mtime))
+        self.assertIn("completion_key_order", inspect.getsource(landing.synthesize_completion))
 
 
 if __name__ == "__main__":

@@ -51,18 +51,26 @@ _spec2 = importlib.util.spec_from_file_location(
 IF = importlib.util.module_from_spec(_spec2)
 _spec2.loader.exec_module(IF)
 
-BUDGET = int(re.search(r"^LEARNINGS_BUDGET_BYTES=(\d+)$", SRC, re.M).group(1))
+# C1: the loop is phasekit_core; the budget is its constant, and the rotation
+# is refusals.rotate_learnings (its program phasekit_core/learnings.py, the
+# bash heredoc verbatim) — run through the bridge in a fresh process.
+import sys
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import refusals as _core_refusals  # noqa: E402
+from _core_bridge import call_core  # noqa: E402
+BUDGET = _core_refusals.LEARNINGS_BUDGET_BYTES
 BATCH = "## Moved from docs/LEARNINGS.md by the phasekit loop (oldest first)\n\n"
 BATCH_P = "## Moved from docs/LEARNINGS.md by the phasekit loop (lowest-ranked)\n\n"
 MARKER = "<!-- phasekit: learnings priority-ordered -->"
 
 
-def fn(name):
-    start = SRC.index("\n" + name + "() {\n") + 1
-    return SRC[start:SRC.index("\n}\n", start) + 3]
+def rotate_in(root):
+    """refusals.rotate_learnings with ROOT_DIR = root (the bash test ran the
+    extracted function with ROOT_DIR/ARTIFACTS_DIR set the same way)."""
+    root = str(root)
+    return call_core("refusals.rotate_learnings", cwd=root,
+                     state={"ENGINE_DIR": str(REPO_ROOT), "ARTIFACTS_DIR": os.path.join(root, "artifacts")})
 
-
-ROTATE = "set -euo pipefail\nLEARNINGS_BUDGET_BYTES=%d\n" % BUDGET + fn("rotate_learnings") + "rotate_learnings\n"
 
 PREAMBLE = ("# Learnings — demo\n\nRules:\n\n- **One dated bullet per entry.** a rule bullet, not an entry\n"
             "\n---\n\n<!-- entries below, newest last -->\n\n")
@@ -130,8 +138,7 @@ class Rotation(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
 
     def rotate(self):
-        env = {**os.environ, "ROOT_DIR": str(self.root), "ARTIFACTS_DIR": str(self.root / "artifacts")}
-        r = subprocess.run(["bash", "-c", ROTATE], capture_output=True, text=True, env=env)
+        r = rotate_in(self.root)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stderr
 
@@ -734,8 +741,7 @@ class NewProject(unittest.TestCase):
         # and the rotation reads it as priority-ordered: pad it over budget
         (root / "artifacts").mkdir(exist_ok=True)
         (root / "docs" / "LEARNINGS.md").write_text(text + "\n" + "".join(bullet(i) for i in range(30)))
-        env = {**os.environ, "ROOT_DIR": str(root), "ARTIFACTS_DIR": str(root / "artifacts")}
-        out = subprocess.run(["bash", "-c", ROTATE], capture_output=True, text=True, env=env).stderr
+        out = rotate_in(root).stderr
         self.assertIn("lowest-ranked", out)
         self.assertIn("**entry 0**", (root / "docs" / "LEARNINGS.md").read_text())
 
@@ -766,12 +772,15 @@ class WrapUpLanding(unittest.TestCase):
     """review #3: a wrap-up that lands an approval-class record rotates like a landing."""
 
     def test_the_wrap_up_rotates_before_it_stages_an_unlanded_record(self):
-        body = fn("wrapup_commit")
-        self.assertIn("rotate_learnings", body)
-        self.assertLess(body.index("rotate_learnings"), body.index("\n  stage_all\n"))
-        guard = body[:body.index("rotate_learnings")]
-        self.assertIn('artifact_never_landed "$ARTIFACTS_DIR/phase-approval.json"', guard)
-        self.assertIn('artifact_never_landed "$ARTIFACTS_DIR/project-complete.json"', guard)
+        # C1: the same order, read from the ported wrapup_commit
+        import inspect
+        from phasekit_core import wrapup
+        body = inspect.getsource(wrapup.wrapup_commit)
+        self.assertIn("refusals.rotate_learnings()", body)
+        self.assertLess(body.index("refusals.rotate_learnings()"), body.index("commit.stage_all()"))
+        guard = body[:body.index("refusals.rotate_learnings()")]
+        self.assertIn('recover.artifact_never_landed(S.art("phase-approval.json"))', guard)
+        self.assertIn('recover.artifact_never_landed(S.art("project-complete.json"))', guard)
 
 
 if __name__ == "__main__":

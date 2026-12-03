@@ -17,36 +17,46 @@ SCRIPT = os.path.join(REPO_ROOT, "scripts", "run-until-done.sh")
 
 
 class CommitGateStructuralTest(unittest.TestCase):
+    # C1: the gate is phasekit_core (commit.post_verify_commit_gates, the
+    # security pair, the scope refusal) behind the shim; the pins read it.
     def setUp(self) -> None:
-        with open(SCRIPT) as f:
-            self.text = f.read()
+        import inspect
+        import sys
+        sys.path.insert(0, REPO_ROOT)
+        from phasekit_core import commit
+        self.commit = commit
+        self.gates = inspect.getsource(commit.post_verify_commit_gates)
+        self.pair = inspect.getsource(commit.staged_touches_security_pair)
+        self.landing = inspect.getsource(commit._commit_from_artifact)
 
     def test_parses(self) -> None:
         r = subprocess.run(["bash", "-n", SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_hard_refusal_pair_and_explanation_artifact(self) -> None:
-        self.assertIn(r"^\.claude/settings\.json$|^\.github/workflows/", self.text)
-        self.assertIn("scope-refusal.json", self.text)
+        self.assertIn('p == ".claude/settings.json" or p.startswith(".github/workflows/")', self.pair)
+        self.assertIn("scope-refusal.json", self.landing)
         # Refusal must explain recovery, not just refuse — and (v0.18.2, the
         # loop owns every commit) a recovery the model can run: editing the
         # files back, never a git index write the command guard refuses.
-        self.assertIn("put those files back as HEAD has them (git show HEAD:<path> > <path>", self.text)
-        self.assertNotIn("git restore --staged", self.text)
+        self.assertIn("put those files back as HEAD has them (git show HEAD:<path> > <path>", self.landing)
+        for p in sorted(os.listdir(os.path.join(REPO_ROOT, "phasekit_core"))):
+            if p.endswith(".py"):
+                with open(os.path.join(REPO_ROOT, "phasekit_core", p)) as f:
+                    self.assertNotIn("git restore --staged", f.read(), p)
 
     def test_scaffold_warning_proceeds_not_blocks(self) -> None:
-        self.assertIn("scope-warning.json", self.text)
-        self.assertIn("Proceeding", self.text)
+        self.assertIn("scope-warning.json", self.gates)
+        self.assertIn("Proceeding", self.gates)
 
     def test_spec_attestation_records_numstat(self) -> None:
-        self.assertIn("spec-change.json", self.text)
-        self.assertIn("--numstat -- docs/SPEC.md", self.text)
-        # Attestation must never gate: no return-nonzero in its branch.
-        # (Anchor on the comment, not on first mention of the filename — since
-        # v0.6.5 the transient-signal family list names it earlier in the file.)
-        parts = self.text.split("SPEC change attestation", 1)
-        self.assertEqual(len(parts), 2, "attestation comment anchor present")
-        self.assertIn("spec-change.json", parts[1])
+        self.assertIn("spec-change.json", self.gates)
+        self.assertIn('"--numstat", "--", "docs/SPEC.md"', self.gates)
+        # Attestation must never gate: no return in its branch.
+        branch = self.gates[self.gates.index('if "docs/SPEC.md" in staged'):]
+        branch = branch[:branch.index("for lf in staged")]
+        self.assertIn("spec-change.json", branch)
+        self.assertNotIn("return", branch)
 
 
 class ScopeScannerFunctionalTest(unittest.TestCase):

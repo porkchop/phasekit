@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "description": "phasekit (C1, design 4.2): the verdict this turn ends with. `verdict` names the artifact you wrote (artifacts/<verdict>.json); `artifact` is that file's JSON, byte for byte the same object. phase-approval needs `phase`; project-complete needs `summary`; phase-blocked needs `reason`.",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["phase-approval", "phase-update", "project-complete", "phase-blocked"]
+    },
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "phase": {"type": ["string", "number"]},
+        "approved": {"type": "boolean"},
+        "final_phase": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "suggested_commit_message": {"type": "string"},
+        "deferrals": {"type": "array", "items": {"type": "object"}},
+        "replan": {"type": "object"},
+        "blocked": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "next_step": {"type": "string"}
+      }
+    }
+  },
+  "required": ["verdict", "artifact"]
+}

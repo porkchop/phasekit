@@ -379,15 +379,19 @@ class LintAtLanding(Base):
         self.assertEqual(self._baseline(repo)["rules"]["no-provenance"], {"src/mod.py": 1})
 
     def test_the_lint_refusal_follows_every_other_shape_check_and_precedes_the_gate(self):
-        src = H.LOOP_SCRIPT.read_text()
-        body = src[src.index("\n_commit_from_artifact() {"):]
-        body = body[:body.index("\n}\n")]
-        i_lint = body.index("lint_refusals update")
+        # C1: the chain is refusals.landing_refusals, walked by commit.py
+        # before the verify gate
+        import inspect
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import commit as core_commit, refusals as core_refusals
+        chain = inspect.getsource(core_refusals.landing_refusals)
+        i_lint = chain.index('lint_refusals("update")')
         for earlier in ("deferral_shape_refusals", "roadmap_open_refusals", "rules_register_refusals",
                         "acceptance_ledger_refusals", "maintenance_scope_refusals",
                         "verify_budget_refusals"):
-            self.assertLess(body.index(earlier), i_lint, earlier)
-        self.assertLess(i_lint, body.index("if ! run_verify_gate; then"))
+            self.assertLess(chain.index(earlier), i_lint, earlier)
+        body = inspect.getsource(core_commit._commit_from_artifact)
+        self.assertLess(body.index("refusals.landing_refusals()"), body.index("if not gate.run_verify_gate():"))
 
 
 class TierEnvironment(Base):

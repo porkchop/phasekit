@@ -52,7 +52,7 @@ class NoVerdictRetryTest(LoopHarness):
         """Runs 288/289/290: real work in the tree, nothing claiming it."""
         scenario = 'echo "in-flight work" >> src.txt\n'
         r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
-        self.assertIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertEqual(self._calls(), 2, "the session was not re-invoked")
         self.assertIn("without writing a verdict artifact", self._prompts()[1])
 
@@ -101,7 +101,7 @@ class NoVerdictRetryTest(LoopHarness):
         """A legitimately empty iteration has nothing to claim; nudging it
         would just burn a turn."""
         r = self._run_loop("true\n", env={"MAX_ITERATIONS": "1"})
-        self.assertNotIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertNotIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertEqual(self._calls(), 1)
         self.assertEqual(r.returncode, 1)
 
@@ -112,7 +112,7 @@ class NoVerdictRetryTest(LoopHarness):
             " > artifacts/phase-approval.json\n"
         )
         r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
-        self.assertNotIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertNotIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertEqual(self._calls(), 1)
         self.assertIn("phase-1: work", self._messages())
 
@@ -123,7 +123,7 @@ class NoVerdictRetryTest(LoopHarness):
                     '{"suggested_commit_message": "OLD PHASE"}\n')
         scenario = 'echo "in-flight work" >> src.txt\n'
         r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
-        self.assertIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertNotIn("OLD PHASE", self._messages())
 
     def test_a_pending_commit_retry_suppresses_it(self):
@@ -147,7 +147,7 @@ class NoVerdictRetryTest(LoopHarness):
         self._write("artifacts/phase-approval.json",
                     '{"suggested_commit_message": "phase-7: stranded"}\n')
         r = self._run_loop(None)
-        self.assertNotIn("asking once for a verdict", r.stdout + r.stderr)
+        self.assertNotIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
         self.assertIn("phase-7: stranded", self._messages())
 
     def test_every_verdict_kind_suppresses_the_retry(self):
@@ -160,15 +160,20 @@ class NoVerdictRetryTest(LoopHarness):
                     f"jq -n '{{suggested_commit_message: \"m\"}}' > artifacts/{artifact}\n"
                 )
                 r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
-                self.assertNotIn("asking once for a verdict", r.stdout + r.stderr)
+                self.assertNotIn("re-asking once, in the same conversation, for the verdict", r.stdout + r.stderr)
 
 
 class StructuralTest(unittest.TestCase):
-    def setUp(self):
-        self.text = LOOP_SCRIPT.read_text(encoding="utf-8")
+    """C1 stage 2: the same facts, judged on phasekit_core (the bash text is
+    gone; docs/c1/STAGE2.md mapping table)."""
 
-    def _fn(self, name):
-        return self.text.split(name + "() {", 1)[1].split("\n}", 1)[0]
+    def setUp(self):
+        import inspect
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import landing, loop
+        self.inspect, self.landing, self.loop = inspect, landing, loop
+        self.text = inspect.getsource(loop._body)
 
     def test_parses(self):
         r = subprocess.run(["bash", "-n", str(LOOP_SCRIPT)], capture_output=True, text=True)
@@ -176,16 +181,16 @@ class StructuralTest(unittest.TestCase):
 
     def test_the_backstop_uses_the_shared_vocabulary(self):
         """Not a second hand-written list of what an ending is."""
-        body = self._fn("has_verdict_artifact")
-        self.assertIn('"${VERDICT_ARTIFACTS[@]}"', body)
+        body = self.inspect.getsource(self.landing.has_verdict_artifact)
+        self.assertIn("VERDICT_ARTIFACTS", body)
         self.assertIn("artifact_written_this_iteration", body)
 
     def test_the_backstop_is_gated_on_a_dirty_tree(self):
-        self.assertIn('&& [[ -n "$(git status --porcelain 2>/dev/null)" ]]', self.text)
+        self.assertIn('and not landing.has_verdict_artifact() and git_out("status", "--porcelain")', self.text)
 
     def test_the_retry_flag_resets_every_iteration(self):
-        loop_top = self.text.split('echo "=== Iteration $iteration ==="', 1)[1][:300]
-        self.assertIn("verdict_retry_used=0", loop_top)
+        loop_top = self.text.split('out("=== Iteration %d ===" % iteration)', 1)[1][:300]
+        self.assertIn("verdict_retry_used = 0", loop_top)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,13 +50,28 @@ _spec.loader.exec_module(H)
 RULE = "The loop owns every commit"
 SCRATCH = "artifacts/scratch/"
 
+# C1 stage 3: the guard is phasekit_core/hooks.py and parses with shfmt
+# (mvdan/sh v3.15.0). Its facts need the parser; without one the guard
+# refuses every command under the loop (tests/test_hook_corpus.py proves it),
+# so these tests SKIP rather than pass for the wrong reason.
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import hooks as HOOKS  # noqa: E402
+SHFMT = HOOKS.shfmt_path()
+NEEDS_SHFMT = ("needs shfmt (design 5.1): the command guard parses with shfmt (mvdan/sh v3.15.0) and neither PHASEKIT_SHFMT "
+               "nor PATH provides it — set PHASEKIT_SHFMT=<path> or install shfmt to run the guard's facts")
+NO_SHFMT = {"PHASEKIT_SHFMT": "/nonexistent/shfmt"}     # set but unusable: no parser, never a PATH fallback
+
 
 # ---------------------------------------------------------------------------
 # 1. the command guard
 # ---------------------------------------------------------------------------
 
 class _GuardBase(unittest.TestCase):
+    needs_shfmt = True
+
     def setUp(self):
+        if self.needs_shfmt and SHFMT is None:
+            self.skipTest(NEEDS_SHFMT)
         self.tmp = Path(tempfile.mkdtemp(prefix="pk-guard-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.proj = self.tmp / "proj"
@@ -314,6 +330,11 @@ class GuardOutsideTheLoop(_GuardBase):
 
 
 class GuardFailsOpenNarrowly(_GuardBase):
+    """C1 stage 3: what stands in when the parse cannot run is now split by
+    session — under the loop nothing does (fail-closed, design 5); in an
+    interactive session the regex does. Runs without shfmt."""
+    needs_shfmt = False
+
     def _no_python_path(self):
         bindir = self.tmp / "bin"
         bindir.mkdir()
@@ -323,29 +344,62 @@ class GuardFailsOpenNarrowly(_GuardBase):
                 os.symlink(src, bindir / tool)
         return str(bindir)
 
-    def test_without_python3_a_regex_stands_in(self):
+    # C1 stage 3 (rewrites test_without_python3_a_regex_stands_in): the hooks
+    # are Python, so without python3 nothing can judge — under the loop every
+    # command is refused, naming the cause; an interactive session is not
+    # wedged (C1-DEVIATION 9: no regex stands in there without python3).
+    def test_without_python3_the_loop_refuses_and_a_human_is_not_wedged(self):
         path = self._no_python_path()
-        self.assertEqual(self.guard("git commit -m x", path=path)[0], 2)
-        self.assertEqual(self.guard("git push --force", loop=False, path=path)[0], 2)
-        self.assertEqual(self.guard("git status", path=path)[0], 0)
+        for c in ("git commit -m x", "git status"):
+            with self.subTest(command=c):
+                rc, err = self.guard(c, path=path)
+                self.assertEqual(rc, 2)
+                self.assertIn("cannot judge this command", err)
         self.assertEqual(self.guard("git commit -m x", loop=False, path=path)[0], 0)
 
     def test_an_unparseable_command_falls_back_not_open(self):
-        rc, _ = self.guard("echo 'unbalanced ; git commit -m x")
+        rc, err = self.guard("echo 'unbalanced ; git commit -m x", env=None if SHFMT else NO_SHFMT)
         self.assertEqual(rc, 2)
+        self.assertIn("cannot judge this command", err)
+
+    def test_without_shfmt_the_loop_refuses_every_command_and_says_why(self):
+        for c in ("git status", "ls", "git commit -m x"):
+            with self.subTest(command=c):
+                rc, err = self.guard(c, env=NO_SHFMT)
+                self.assertEqual(rc, 2, c)
+                self.assertIn("shfmt is not installed", err)
+                self.assertEqual(len([ln for ln in err.splitlines() if ln.strip()]), 1, err)
+        self.assertEqual(self.guard("git status", loop=False, env=NO_SHFMT)[0], 0)
+        self.assertEqual(self.guard("git commit -m x", loop=False, env=NO_SHFMT)[0], 0)
+        self.assertEqual(self.guard("git reset --hard", loop=False, env=NO_SHFMT)[0], 2)
 
 
 # ---------------------------------------------------------------------------
 # 2. every session prompt states the rule; none tells a model to commit
 # ---------------------------------------------------------------------------
 
-def _loop_block(start, end):
-    return H._extract_block(start, end)
+# C1 stage 3: the loop is phasekit_core; the pins below read (or drive) the
+# PORTED function ("module.fn"), the same fact.
+import inspect  # noqa: E402
+import importlib  # noqa: E402
+from _core_bridge import call_core, result_of  # noqa: E402
 
 
-def _fn(name):
-    """A loop function, whole (the harness's extractor stops before the brace)."""
-    return H._extract_block(rf"^{re.escape(name)}\(\) \{{", r"^\}") + "\n}\n"
+def _core(qual):
+    mod, fn = qual.rsplit(".", 1)
+    return getattr(importlib.import_module("phasekit_core." + mod), fn)
+
+
+def _src(qual):
+    return inspect.getsource(_core(qual))
+
+
+def _py(code, cwd):
+    """Run `code` in a fresh python with the package importable (cwd = a
+    scratch dir); returns the CompletedProcess."""
+    pre = "import sys, os, json\nsys.path.insert(0, %r)\n" % str(REPO_ROOT)
+    return subprocess.run([sys.executable, "-B", "-c", pre + code], cwd=str(cwd),
+                          capture_output=True, text=True, timeout=120)
 
 
 class EveryPromptStatesTheRule(unittest.TestCase):
@@ -360,23 +414,47 @@ class EveryPromptStatesTheRule(unittest.TestCase):
                 self.assertIn(SCRATCH, text)
 
     def test_the_prompts_the_loop_composes(self):
-        src = LOOP.read_text()
-        for start, end in ((r"^compose_light_prompt\(\) \{", r"^\}"),
-                           (r"^run_light_final_review\(\) \{", r"^\}")):
-            with self.subTest(block=start):
-                block = _loop_block(start, end)
-                self.assertIn(RULE, block)
-                self.assertIn(SCRATCH, block)
-        verdict = src[src.index("VERDICT_RETRY_EOF'"):src.index("\nVERDICT_RETRY_EOF\n")]
-        self.assertIn(RULE, verdict)
+        # C1 stage 3: driven — the prompt files prompt.py composes and hands
+        # to the turn (light build, light final review); the no-verdict re-ask
+        # (the retired retry prompt's successor, docs/c1/STAGE2.md) states it too.
+        d = Path(tempfile.mkdtemp(prefix="pk-prompts-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "artifacts" / "logs").mkdir(parents=True)
+        (d / "base.txt").write_text("BASE PROMPT\n")
+        r = _py("""
+from phasekit_core import prompt
+from phasekit_core.ctx import S
+d = os.getcwd()
+S.ROOT_DIR, S.ARTIFACTS_DIR, S.ITER_START_MARKER = d, d + "/artifacts", d + "/marker"
+seen = {"light": open(prompt.compose_light_prompt(d + "/base.txt")).read()}
+def turn(pf, mode, it, retry):
+    seen["review"] = open(pf).read()
+    return 0
+prompt.run_light_final_review(turn, lambda *a: False, lambda *a: False)
+seen["reask"] = prompt.VERDICT_REASK_PROMPT
+print("__seen__" + json.dumps(seen))
+""", d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        seen = json.loads(r.stdout.split("__seen__", 1)[1])
+        self.assertIn("BASE PROMPT", seen["light"])
+        for block in ("light", "review"):
+            with self.subTest(block=block):
+                self.assertIn(RULE, seen[block])
+                self.assertIn(SCRATCH, seen[block])
+        self.assertIn(RULE, seen["reask"])
 
     def test_the_wrapup_nudge(self):
-        self.assertIn("The loop owns every commit", (REPO_ROOT / ".claude/hooks/wrapup-nudge.sh").read_text())
+        # C1 stage 3: the nudge's text is phasekit_core/hooks.py's.
+        self.assertIn("The loop owns every commit", HOOKS.WRAPUP_MESSAGE)
 
     def test_no_prompt_or_recovery_path_tells_the_model_to_run_a_git_write(self):
         corpus = {rel: (REPO_ROOT / rel).read_text() for rel in self.FILES}
         corpus["scripts/run-until-done.sh (strings)"] = "\n".join(
             ln for ln in LOOP.read_text().splitlines() if not ln.lstrip().startswith("#"))
+        # C1 stage 3: the shim's loop is phasekit_core — its strings too.
+        for f in sorted((REPO_ROOT / "phasekit_core").glob("*.py")):
+            corpus[f"phasekit_core/{f.name} (strings)"] = "\n".join(
+                ln for ln in f.read_text().splitlines() if not ln.lstrip().startswith("#"))
         bad = re.compile(r"git restore --staged|finish or revert the rest|then re-commit|"
                          r"(?<!never )\brun `?git (commit|add|stash|checkout|reset)\b|"
                          r"(?<!never )\b(run|use) git (commit|add)\b", re.I)
@@ -559,9 +637,9 @@ git show HEAD:artifacts/project-complete.json > artifacts/project-complete.json
         self.assertEqual(repo.head_branch(), "main", out)
 
     def test_a_squash_never_judges_a_worktree_that_differs_from_head(self):
-        fn = H._extract_block(r"^squash_to_target\(\) \{", r"^\}")
-        i_dirty = fn.index("_boundary_dirty_paths")
-        i_gate = fn.index("run_verify_gate")
+        fn = _src("branch.squash_to_target")
+        i_dirty = fn.index("landing.boundary_dirty_paths()")
+        i_gate = fn.index("gate.run_verify_gate()")
         self.assertLess(i_dirty, i_gate)
         self.assertIn("squash deferred — the worktree differs from HEAD", fn)
 
@@ -622,12 +700,15 @@ class SubjectsComeFromThePlan(_Loop):
 
 def _plan_fn(phases_text, mode, pid, since=None, cwd=None):
     """Run the loop's own _phase_plan_py in a scratch dir holding docs/PHASES.md."""
-    fn = _fn("_phase_plan_py")
+    # C1: _phase_plan_py's heredoc is phasekit_core/plan.py, run exactly as
+    # commit._plan runs it (python3 -I -B, the project as cwd).
     d = Path(cwd or tempfile.mkdtemp(prefix="pk-plan-"))
     (d / "docs").mkdir(exist_ok=True)
     (d / "docs" / "PHASES.md").write_text(phases_text)
     args = [mode, pid] + ([since] if since else [])
-    r = subprocess.run(["bash", "-c", fn + '\n_phase_plan_py "$@"', "x"] + args,
+    boot = ("import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
+            "runpy.run_module('phasekit_core.plan', run_name='__main__')")
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", boot, str(REPO_ROOT)] + args,
                        cwd=str(d), capture_output=True, text=True, timeout=30)
     if cwd is None:
         shutil.rmtree(d, ignore_errors=True)
@@ -693,14 +774,12 @@ class Scratch(_Loop):
         self.assertFalse(repo.tracked("artifacts/scratch/n.txt", "HEAD"), self.out(r))
 
     def _clear(self, root, label):
-        fn = _fn("clear_scratch_at_iteration_start")
-        sij = _fn("supervising_iteration_json")
+        # C1 stage 3: the ported loop.clear_scratch_at_iteration_start.
         if label is None:
             (root / "artifacts" / "iteration-mode.json").unlink(missing_ok=True)
         else:
             (root / "artifacts" / "iteration-mode.json").write_text(json.dumps({"iteration": label}))
-        r = subprocess.run(["bash", "-c", f'ARTIFACTS_DIR="{root}/artifacts"\n{sij}\n{fn}\nclear_scratch_at_iteration_start'],
-                           capture_output=True, text=True, timeout=30)
+        r = call_core("loop.clear_scratch_at_iteration_start", cwd=root)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_cleared_when_an_iteration_starts_and_kept_within_one(self):
@@ -720,13 +799,22 @@ class Scratch(_Loop):
         self.assertTrue((root / "artifacts" / "scratch").is_dir())
 
     def test_the_loop_excludes_it_and_every_commit_path_unstages_it(self):
-        src = LOOP.read_text()
-        self.assertIn('"artifacts/scratch/"', H._extract_block(r"^ensure_transients_excluded\(\) \{", r"^\}"))
-        for fn in ("stage_landing_tree", "wrapup_commit", "deadline_lastresort_commit"):
+        root = Path(tempfile.mkdtemp(prefix="pk-scratch-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "artifacts").mkdir()
+        r = call_core("commit.ensure_transients_excluded", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("artifacts/scratch/", (root / ".git" / "info" / "exclude").read_text().splitlines())
+        for fn in ("commit.stage_landing_tree", "wrapup.wrapup_commit", "wrapup.deadline_lastresort_commit"):
             with self.subTest(fn=fn):
-                self.assertIn('git reset -q -- "$ARTIFACTS_DIR/scratch"',
-                              H._extract_block(rf"^{fn}\(\) \{{", r"^\}"))
-        self.assertIn("clear_scratch_at_iteration_start || true", src)
+                self.assertIn('git("reset", "-q", "--", S.art("scratch"))', _src(fn))
+        # `clear_scratch_at_iteration_start || true`: the loop calls it at the
+        # start, and a scratch it cannot clear never stops the loop.
+        self.assertIn("clear_scratch_at_iteration_start()", _src("loop._body"))
+        (root / "artifacts" / "scratch").write_text("a file where the directory goes")
+        r = call_core("loop.clear_scratch_at_iteration_start", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -908,8 +996,8 @@ git add -A; git commit -qm "completion" -m "Phasekit-Kind: completion"
         self.assertEqual(repo.verify_calls(), 1, "an ungated tree counted as verified\n" + self.out(r))
 
     def test_m4_the_rest_is_unlanded_only_when_it_did_not_land(self):
-        fn = _fn("land_completion_leftovers")
-        self.assertLess(fn.index('!= "$head0"'), fn.index(".unlanded = {"))
+        fn = _src("landing.land_completion_leftovers")
+        self.assertLess(fn.index('rev("HEAD") != head0'), fn.index('cur["unlanded"] = {'))
 
 
 class ReviewRound3(_Loop):
@@ -1121,9 +1209,9 @@ cp artifacts/phase-verify-failed.json "$STUB_DIR/pvf.json"
         self.assertIn("git commit", text)
 
     def test_minor4_every_gated_loop_commit_clears_a_commit_refusal(self):
-        for fn in ("wrapup_commit", "land_kept_out_claim", "_commit_from_artifact"):
+        for fn in ("wrapup.wrapup_commit", "landing.land_kept_out_claim", "commit._commit_from_artifact"):
             with self.subTest(fn=fn):
-                self.assertIn("clear_commit_refusal", _fn(fn))
+                self.assertIn("gate.clear_commit_refusal()", _src(fn))
 
 
 class ReviewRound5(_Loop):
@@ -1183,7 +1271,10 @@ touch "$(git rev-parse --git-path index.lock)"
         self.assertIn("older work", repo.git("show", "main:src.txt"), out)
 
     def test_minor3_phasekit_verify_honours_a_locked_index(self):
-        self.assertIn("STAGE_LOCKED", _fn("phasekit_verify"))
+        # driven end to end by tests/test_iteration_facts.py ReviewRound11Minors
+        # test_a_stale_index_lock_is_named_with_what_to_do_and_nothing_runs
+        fn = _src("cli.phasekit_verify")
+        self.assertLess(fn.index("commit.stage_landing_tree(drv"), fn.index("if S.STAGE_LOCKED:"))
 
 
 class ReviewRound6(_Loop):
@@ -1212,28 +1303,42 @@ jq -n '{summary: "repaired"}' > artifacts/phase-update.json
         self.assertIn("repair", repo.git("show", "main:src.txt"), out)
 
     def test_minor2_redaction_of_one_line_and_unterminated_keys_and_more_token_shapes(self):
-        defs = "\n".join(l for l in LOOP.read_text().splitlines() if l.startswith(("CREDENTIAL_TOKEN_RE=", "PRIVATE_KEY_RE=")))
         pat = "github_pat_" + "A1" * 11 + "_" + "b2c" * 19 + "d2"   # the real shape (round 7)
         text = ("pre\nx -----BEGIN OPENSSH PRIVATE KEY----- abc -----END OPENSSH PRIVATE KEY----- tail\n"
                 "mid " + pat + " gho_" + "b" * 22 + "\n-----BEGIN EC PRIVATE KEY-----\nunterminated-body\n")
-        r = subprocess.run(["bash", "-c", defs + "\n" + _fn("redact_credentials") + "\nredact_credentials"],
-                           input=text, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        red = _core("gate.redact_credentials")(text)
         for secret in ("abc", pat, "gho_", "unterminated-body"):
-            self.assertNotIn(secret, r.stdout)
-        self.assertIn("pre", r.stdout)
-        self.assertIn("tail", r.stdout)
-        self.assertEqual(r.stdout.count("[REDACTED PRIVATE KEY]"), 2, r.stdout)
+            self.assertNotIn(secret, red)
+        self.assertIn("pre", red)
+        self.assertIn("tail", red)
+        self.assertEqual(red.count("[REDACTED PRIVATE KEY]"), 2, red)
 
     def test_minor3_the_wrap_up_stages_through_the_loud_path_and_names_what_it_could_not(self):
-        fn = _fn("wrapup_commit")
-        self.assertIn("stage_all", fn)
+        fn = _src("wrapup.wrapup_commit")
+        self.assertIn("commit.stage_all()", fn)
+        self.assertNotIn('git("add", "-A")', fn, "never the quiet add")
         self.assertIn("EXCEPT paths git cannot stage", fn)
-        self.assertIn("stage_all", _fn("stage_landing_tree"))
+        self.assertIn("stage_all()", _src("commit.stage_landing_tree"))
 
     def test_minor4_no_lock_is_removed_inside_a_live_model_turn(self):
-        fn = _fn("git_add_all")
-        self.assertLess(fn.index('VERIFY_INVOKER:-loop}" == model'), fn.index('release_stale_index_lock "run-until-done (staging)"'))
+        fn = _src("commit.git_add_all")
+        self.assertLess(fn.index('if S.VERIFY_INVOKER == "model":'),
+                        fn.index('release_stale_index_lock("run-until-done (staging)")'))
+        # driven: a stale lock (older than 10 s) under a model's verify stays;
+        # under the loop it is released and the staging goes through.
+        for invoker, kept in (("model", True), ("loop", False)):
+            with self.subTest(invoker=invoker):
+                root = Path(tempfile.mkdtemp(prefix="pk-lock-"))
+                self.addCleanup(shutil.rmtree, root, True)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                (root / "f.txt").write_text("x\n")
+                lock = root / ".git" / "index.lock"
+                lock.write_text("")
+                os.utime(lock, (1, 1))
+                r = call_core("commit.git_add_all", cwd=root,
+                              state={"VERIFY_INVOKER": invoker, "print_result": 1})
+                self.assertEqual(lock.exists(), kept, r.stdout + r.stderr)
+                self.assertEqual(result_of(r).split(" ", 1)[0], "False" if kept else "True", r.stdout + r.stderr)
 
 
 class ReviewRound7(_Loop):
@@ -1268,7 +1373,11 @@ exit 1
                          "iteration 7's record was re-recorded over iteration 8's work\n" + out)
 
     def test_minor2_github_pat_matches_only_its_real_shape(self):
-        defs = "\n".join(l for l in LOOP.read_text().splitlines() if l.startswith("CREDENTIAL_TOKEN_RE="))
+        # C1: the ERE is phasekit_core.gate.CREDENTIAL_TOKEN_RE, still judged by grep -E
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import gate as core_gate
+        import shlex
+        defs = "CREDENTIAL_TOKEN_RE=" + shlex.quote(core_gate.CREDENTIAL_TOKEN_RE)
         real = "github_pat_" + "A1" * 11 + "_" + "b2c" * 19 + "d2"
         for text, hit in (("github_pat_rotation_procedure_notes_here", False),
                           ("github_pat_XXXXXXXXXXXXXXXXXXXXXXXXXXXX", False), (real, True)):
@@ -1314,16 +1423,26 @@ class ContractPins(unittest.TestCase):
         self.assertIn("scratch", self.art)
 
     def test_the_conventions_are_declared_where_they_say(self):
+        # C1 stage 3: two `declared_in` entries are shims now — the loop
+        # (scripts/run-until-done.sh execs phasekit_core) and the command
+        # guard (.claude/hooks/deny-dangerous-commands.sh execs
+        # phasekit_core/hooks.py); the declaring text is the module's. Each
+        # shim must still name its module, so the mapping cannot go stale.
+        from _core_bridge import declared_text
         for name, marker in (("loop-owns-commits", RULE), ("planned-paths", "Planned paths:")):
             c = self.conv[name]
             self.assertEqual(c["marker"], marker)
             for rel in c["declared_in"]:
                 with self.subTest(convention=name, file=rel):
-                    self.assertIn(marker, (REPO_ROOT / rel).read_text())
+                    self.assertIn(marker, declared_text(rel))
 
     def test_the_guard_reads_stdin_first(self):
-        text = HOOK.read_text()
-        self.assertLess(text.index('_payload="$(cat'), text.index('_payload="${CLAUDE_TOOL_INPUT'))
+        # C1 stage 3: phasekit_core/hooks.py — run_hook drains stdin, and
+        # guard_main reads CLAUDE_TOOL_INPUT only when that was empty.
+        import inspect
+        self.assertIn("raw = _drain()", inspect.getsource(HOOKS.run_hook))
+        self.assertIn('payload = raw if raw else os.environ.get("CLAUDE_TOOL_INPUT", "")',
+                      inspect.getsource(HOOKS.guard_main))
 
 
 if __name__ == "__main__":

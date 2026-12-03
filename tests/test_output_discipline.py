@@ -116,9 +116,33 @@ class DeferralsContract(unittest.TestCase):
         for phrase in ("`severity`", "BLOCKER | MAJOR | MINOR", "files nothing", "absent means MINOR"):
             self.assertIn(phrase, prompt, phrase)
         # the loop's WARN names the same three words, in the same order
-        loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        self.assertIn("deferral severity outside BLOCKER | MAJOR | MINOR is not a grade", loop)
-        self.assertIn('$s == "BLOCKER" or $s == "MAJOR" or $s == "MINOR"', loop)
+        # (C1 stage 3B: commit.normalize_deferral_keys, driven — the three
+        # words pass silently, any other word is named in the WARN)
+        import os
+        import shutil
+        import sys
+        import tempfile
+        sys.path.insert(0, str(REPO_ROOT / "tests"))
+        from _core_bridge import call_core
+        root = Path(tempfile.mkdtemp(prefix="pk-severity-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "artifacts").mkdir()
+        rec = root / "artifacts" / "phase-approval.json"
+
+        def warn(*severities):
+            rec.write_text(json.dumps({"phase": "p", "deferrals": [
+                {"item": "thing %d" % i, "key": "k%d" % i, "severity": sv}
+                for i, sv in enumerate(severities)]}))
+            r = call_core("commit.normalize_deferral_keys", str(rec), cwd=root,
+                          env={k: "" for k in os.environ if k.startswith("PHASEKIT_")})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stderr
+
+        self.assertEqual(warn("BLOCKER", "MAJOR", "MINOR"), "")
+        out = warn("MINOR", "HIGH")
+        self.assertIn("deferral severity outside BLOCKER | MAJOR | MINOR is not a grade", out)
+        self.assertIn("k1=HIGH", out)
+        self.assertNotIn("k0=", out)
 
     def test_the_manifest_artifact_keys_agree_with_the_convention(self):
         # v0.12.1 (review finding): the conventions entry said verdict

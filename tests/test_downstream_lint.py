@@ -35,7 +35,13 @@ def _shipped_python_files() -> list[Path]:
     spec = importlib.util.spec_from_file_location("enrich_downstream_lint_test", ENRICH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return [REPO_ROOT / rel for rel in module.ALWAYS_INSTALLED_FILE_PATHS if rel.endswith(".py")]
+    # C1 stage 4: the core package (phasekit_core/) is not installed downstream (test below)
+    return [REPO_ROOT / rel for rel in module.ALWAYS_INSTALLED_FILE_PATHS
+            if rel.endswith(".py") and not rel.startswith("phasekit_core/")]
+
+
+def _core_python_files() -> list[Path]:
+    return sorted((REPO_ROOT / "phasekit_core").glob("*.py"))
 
 
 def _unchained_raises(tree: ast.AST) -> list[int]:
@@ -79,6 +85,18 @@ class DownstreamLint(unittest.TestCase):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             self.assertEqual(_unchained_raises(tree), [],
                              f"{path.name}: raise inside except without `from`")
+
+    # C1 stage 4 (design 5.2): the `C1 stage 4:` skip is RETIRED, its fact
+    # settled — phasekit_core/ is not installed into a vendored project (the
+    # core refuses to run one, D-C1-2), so no downstream ruff config ever
+    # lints it; it ships with the engine and is held to the engine's style.
+    # What stays pinned is that it stays out of the downstream install.
+    def test_the_core_package_is_not_installed_downstream(self):
+        spec = importlib.util.spec_from_file_location("enrich_downstream_lint_core", ENRICH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual([p for p in module.ALWAYS_INSTALLED_FILE_PATHS if p.startswith("phasekit_core/")], [])
+        self.assertTrue(_core_python_files(), "the engine still carries the package")
 
     def test_the_raise_check_catches_what_it_claims(self):
         bad = ast.parse("try:\n    x()\nexcept ValueError:\n    raise KeyError('k')\n")

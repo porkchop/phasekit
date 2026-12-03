@@ -131,57 +131,71 @@ class WhatUnderTheLoopMeans(L._GuardBase):
         self.assertEqual(self.guard("git push origin operator-x", loop=False)[0], 0)
 
     def test_the_loop_exports_both_before_its_first_model_turn(self):
-        text = L.LOOP.read_text()
-        first_turn = text.index('run_once "$PROMPT_FILE" "new"')
-        for var in ('export PHASEKIT_ARTIFACTS_DIR=', 'export PHASEKIT_ITER_MARKER='):
+        # C1 stage 2: judged on phasekit_core's loop (main exports the first,
+        # _body the second, both before the first turn's run_once).
+        import inspect
+        import sys
+        sys.path.insert(0, str(L.REPO_ROOT))
+        from phasekit_core import loop as core_loop
+        text = inspect.getsource(core_loop.main) + inspect.getsource(core_loop._body)
+        first_turn = text.index("rc = run_once(S.PROMPT_FILE, mode, iteration, retries_used)")
+        for var in ('os.environ["PHASEKIT_ARTIFACTS_DIR"] =', 'os.environ["PHASEKIT_ITER_MARKER"] ='):
             self.assertIn(var, text)
             self.assertLess(text.index(var), first_turn, var)
 
 
 class TheFallbackAgrees(L._GuardBase):
-    """Without python3 (or when the parse fails) one pair of regexes decides."""
-    def _no_python_path(self):
-        return L.GuardFailsOpenNarrowly._no_python_path(self)
+    """When the parse cannot run (C1 stage 3: no shfmt, or shfmt cannot parse
+    the command) the destructive regex decides in an INTERACTIVE session;
+    under the loop nothing stands in — the command is refused (design 5)."""
+    needs_shfmt = False
 
-    def test_without_python3(self):
-        path = self._no_python_path()
+    def test_without_shfmt(self):
+        # C1 stage 3 (was test_without_python3): the same interactive cases;
+        # under the loop every command is refused, `git status` included.
         cases = [("git push origin operator-x", False, 0), ("git push --force", False, 2),
                  ("git push origin +main", False, 2), ("git reset --hard", False, 2),
                  ("git clean -fdx", False, 2), ("git tag -d v1", False, 2), ("git tag v1", False, 0),
                  ("rm -rf .git", False, 2), ("git commit -m x", False, 0),
                  ("git push origin operator-x", True, 2), ("git commit -m x", True, 2),
-                 ("git status", True, 0)]
+                 ("git status", True, 2)]
         for c, loop, want in cases:
             with self.subTest(command=c, loop=loop):
-                self.assertEqual(self.guard(c, loop=loop, path=path)[0], want, c)
+                self.assertEqual(self.guard(c, loop=loop, env=L.NO_SHFMT)[0], want, c)
 
     def test_an_unparseable_command(self):
-        self.assertEqual(self.guard("echo 'unbalanced ; git push origin x", loop=False)[0], 0)
-        self.assertEqual(self.guard("echo 'unbalanced ; git push --force", loop=False)[0], 2)
-        self.assertEqual(self.guard("echo 'unbalanced ; git push origin x")[0], 2)
+        env = None if L.SHFMT else L.NO_SHFMT
+        self.assertEqual(self.guard("echo 'unbalanced ; git push origin x", loop=False, env=env)[0], 0)
+        self.assertEqual(self.guard("echo 'unbalanced ; git push --force", loop=False, env=env)[0], 2)
+        self.assertEqual(self.guard("echo 'unbalanced ; git push origin x", env=env)[0], 2)
 
-    def test_one_source_for_the_regexes(self):
-        text = L.HOOK.read_text()
-        self.assertEqual(text.count("PK_GUARD_DESTRUCTIVE_RE='"), 1)
-        self.assertEqual(text.count("PK_GUARD_LOOP_RE='"), 1)
-        self.assertIn('os.environ.get("PK_GUARD_DESTRUCTIVE_RE"', text)
-        self.assertIn('os.environ.get("PK_GUARD_LOOP_RE"', text)
+    def test_one_source_for_the_regex(self):
+        # C1 stage 3: one constant in phasekit_core/hooks.py, read only by the
+        # interactive fallback; the loop-rule regex is retired with the loop's
+        # fallback (fail-closed).
+        import inspect
+        text = inspect.getsource(L.HOOKS)
+        self.assertEqual(text.count("DESTRUCTIVE_RE_TEXT = "), 1)
+        self.assertNotIn("PK_GUARD_LOOP_RE", text)
+        self.assertIn("DESTRUCTIVE_RE.search(cmd)", inspect.getsource(L.HOOKS.regex_verdict))
+        for rel in (".claude/hooks/deny-dangerous-commands.sh", "plugin/hooks/run-hook.sh"):
+            self.assertNotIn("PK_GUARD_", (L.REPO_ROOT / rel).read_text(), rel)
 
 
 class ReviewRound1(L._GuardBase):
     """Fresh-context review, round 1 (each red before its fix)."""
 
     def test_major1_the_fallback_sees_a_flag_right_after_push(self):
-        path = L.GuardFailsOpenNarrowly._no_python_path(self)
+        # C1 stage 3: the fallback is the no-parser path (was no python3)
         for c in ("git push -f origin main", "git push -d origin x", "git push -uf origin x",
                   "git push -f", "git push +main", "git push :x"):
             with self.subTest(command=c):
-                self.assertEqual(self.guard(c, loop=False, path=path)[0], 2, c)
-                # and the python parse-failure path (an unbalanced quote)
+                self.assertEqual(self.guard(c, loop=False, env=L.NO_SHFMT)[0], 2, c)
+                # and the parse-failure path (an unbalanced quote)
                 self.assertEqual(self.guard(c + '; echo "oops', loop=False)[0], 2, c)
         for c in ("git push origin operator-x", "git tag -F notes.txt v1", "git push origin :"):
             with self.subTest(command=c):
-                self.assertEqual(self.guard(c, loop=False, path=path)[0], 0, c)
+                self.assertEqual(self.guard(c, loop=False, env=L.NO_SHFMT)[0], 0, c)
 
     def test_minor1_a_long_option_prefix_is_that_option(self):
         for c in ("git push --del origin x", "git push --mir", "git push --force-w", "git push --pru",
@@ -240,7 +254,13 @@ class ReviewRound2(L._GuardBase):
         for c in ("G=git; $G push origin main", "${GIT:-git} push", '"$(which git)" commit -am x'):
             with self.subTest(command=c):
                 self.assertEqual(self.guard(c)[0], 2, c)
-        self.assertEqual(self.guard("$EDITOR notes.md", loop=True)[0], 0)
+        # C1 stage 3 (row 1300, design 5): under the loop a command word that
+        # is not a plain literal is refused — the guard cannot judge what runs
+        # (was allowed: `$EDITOR` could be `git push`).
+        rc, err = self.guard("$EDITOR notes.md", loop=True)
+        self.assertEqual(rc, 2)
+        self.assertIn("command word is not a literal", err)
+        self.assertEqual(self.guard("$EDITOR notes.md", loop=False)[0], 0)
 
     def test_minors(self):
         (self.proj / "link").symlink_to(self.proj)
@@ -328,10 +348,10 @@ class ReviewRound4(L._GuardBase):
 
 class ReviewRound5(L._GuardBase):
     def test_major3_the_fallback_sees_a_subcommand_before_an_operator(self):
-        path = L.GuardFailsOpenNarrowly._no_python_path(self)
+        # C1 stage 3: with no parser the loop refuses outright (fail-closed)
         for c in ("git push;", "git stash&&true", "git push|cat", "(git commit -am x)"):
             with self.subTest(command=c):
-                self.assertEqual(self.guard(c, path=path)[0], 2, c)
+                self.assertEqual(self.guard(c, env=L.NO_SHFMT)[0], 2, c)
         self.assertEqual(self.guard('echo $(echo ")"); git push;')[0], 2)
 
     def test_the_round4_rewrite_is_gone_and_its_holes_with_it(self):

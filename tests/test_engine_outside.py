@@ -17,6 +17,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -181,6 +182,8 @@ class EngineFixture(unittest.TestCase):
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "GIT_CONFIG_NOSYSTEM": "1",
         })
+        if os.environ.get("PHASEKIT_SHFMT"):   # C1 (design 5.1): the guard's parser override
+            e["PHASEKIT_SHFMT"] = os.environ["PHASEKIT_SHFMT"]
         e.update({k: v for k, v in extra.items() if v is not None})
         for k, v in extra.items():
             if v is None:
@@ -324,6 +327,12 @@ class Init(EngineFixture):
 
 
 class HostLoopPinned(EngineFixture):
+    def setUp(self):
+        # C1 (design 5.1): a pinned turn's guard probe requires shfmt under the loop
+        from _layout import require_shfmt
+        require_shfmt()
+        super().setUp()
+
     """§9 AC2 + the cross-talk audit: a pinned project with NO engine file,
     the engine read-only, one loop pass lands one commit; nothing under the
     engine changes and the commit carries no engine path."""
@@ -473,6 +482,12 @@ class PinnedLayoutWins(EngineFixture):
 
 
 class GuardFailsClosed(EngineFixture):
+    def setUp(self):
+        # C1 (design 5.1): a pinned turn's guard probe requires shfmt under the loop
+        from _layout import require_shfmt
+        require_shfmt()
+        super().setUp()
+
     """The plugin's guard must be PROVEN live before every pinned turn; when
     it cannot be, the turn is refused — never run unguarded."""
 
@@ -515,30 +530,50 @@ class GuardFailsClosed(EngineFixture):
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
 
     def test_a_guard_that_does_not_refuse(self):
+        # C1 stage 3: the guard is phasekit_core/hooks.py behind the plugin's
+        # dispatcher — a guard that allows everything is that module's.
         proj = self.new_project()
-        eng = self._engine_copy(lambda d: (d / ".claude" / "hooks" / "deny-dangerous-commands.sh")
-                                .write_text("#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n"))
-        r = self._run(proj, eng)
+
+        def allow_all(d):
+            m = d / "phasekit_core" / "hooks.py"
+            m.write_text(m.read_text().replace("def guard_main(raw):\n", "def guard_main(raw):\n    return ALLOW\n", 1))
+        r = self._run(proj, self._engine_copy(allow_all))
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
         self.assertIn("did not refuse", r.stdout + r.stderr)
 
-    def test_a_missing_stop_hook(self):
+    def test_a_missing_hooks_package(self):
+        # C1 stage 3 (was test_a_missing_stop_hook — the Stop hook is retired):
+        # the plugin's link to the engine's package leads nowhere.
         proj = self.new_project()
-        eng = self._engine_copy(lambda d: (d / ".claude" / "hooks" / "require-verdict.sh").unlink())
+        eng = self._engine_copy(lambda d: (d / "plugin" / "phasekit_core").unlink())
         r = self._run(proj, eng)
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
 
-    def test_hooks_json_without_the_stop_hook(self):
+    def test_hooks_json_without_the_nudge_after_a_tool(self):
+        # C1 stage 3 (was test_hooks_json_without_the_stop_hook): the probe
+        # proves every wiring the plugin still has.
         proj = self.new_project()
 
-        def drop_stop(d):
+        def drop_post(d):
             hj = d / "plugin" / "hooks" / "hooks.json"
             data = json.loads(hj.read_text())
-            del data["hooks"]["Stop"]
+            del data["hooks"]["PostToolUse"]
             hj.write_text(json.dumps(data))
-        r = self._run(proj, self._engine_copy(drop_stop))
+        r = self._run(proj, self._engine_copy(drop_post))
         self._assert_refused(r, proj, _git(proj, "rev-parse", "HEAD"))
-        self.assertIn("does not wire require-verdict on Stop", r.stdout + r.stderr)
+        self.assertIn("does not wire wrapup-nudge on PostToolUse", r.stdout + r.stderr)
+
+    def test_a_retired_stop_wiring_left_in_hooks_json_is_harmless(self):
+        proj = self.new_project()
+
+        def add_stop(d):
+            hj = d / "plugin" / "hooks" / "hooks.json"
+            data = json.loads(hj.read_text())
+            data["hooks"]["Stop"] = [{"hooks": [{"type": "command",
+                                                 "command": 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh" require-verdict'}]}]
+            hj.write_text(json.dumps(data))
+        r = self._run(proj, self._engine_copy(add_stop))
+        self.assertNotIn("REFUSING", r.stdout + r.stderr)
 
     def test_a_planted_project_wiring_cannot_switch_the_guard_off(self):
         """Review M1: a session writes .claude/hooks/<guard>.sh plus a settings
@@ -994,7 +1029,13 @@ class StaticPins(unittest.TestCase):
             text = (REPO_ROOT / rel).read_text()
             blocks = re.findall(r"<<'?([A-Z_]+_EOF)'?\n(.*?)\n\1\n", text, re.S)
             corpus[f"{rel} heredocs"] = "\n".join(body for _tag, body in blocks)
-        corpus["run-until-done.sh heredocs"] = corpus["scripts/run-until-done.sh heredocs"]
+        # C1 stage 2: the loop's prompt texts are phasekit_core/prompt.py's
+        # constants (the bash heredocs byte for byte).
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import prompt as _prompt
+        corpus["run-until-done.sh heredocs"] = "\n".join(
+            getattr(_prompt, n) for n in ("LIGHT_OVERRIDES", "MAINTENANCE_OVERRIDES", "LIGHT_REVIEW_PROMPT",
+                                         "_CONTRACTS_HEAD", "_CONTRACTS_TAIL", "VERDICT_REASK_PROMPT"))
         self.assertIn("LIGHT MODE", corpus["run-until-done.sh heredocs"])
         for name, text in corpus.items():
             for banned in ("bash scripts/phasekit.sh", "scripts/phasekit-contracts.py"):
@@ -1041,6 +1082,8 @@ class StaticPins(unittest.TestCase):
     def test_the_plugin_carries_the_engines_own_agents_and_hooks(self):
         self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "agents"), "../.claude/agents")
         self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "hooks" / "scripts"), "../../.claude/hooks")
+        # C1 stage 3: the hooks are the engine's package, reached through the plugin
+        self.assertEqual(os.readlink(REPO_ROOT / "plugin" / "phasekit_core"), "../phasekit_core")
         self.assertEqual(sorted(p.name for p in (REPO_ROOT / "plugin" / "agents").iterdir()),
                          sorted(p.name for p in (REPO_ROOT / ".claude" / "agents").iterdir()))
 
@@ -1059,6 +1102,60 @@ class StaticPins(unittest.TestCase):
             code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
             for m in re.findall(r"(?<!:-)\$\{?ROOT_DIR\}?/(scripts/[A-Za-z0-9_.-]+|CONTINUE_PROMPT\.txt|\.claude/(?:hooks|agents)\S*|plugin\S*)", code):
                 self.assertEqual(m, "scripts/phasekit-verify.sh", f"{rel} reads {m} from the project")
+
+
+class VendoredRunTargetRetired(unittest.TestCase):
+    """C1 (D-C1-2, design 1.1): the vendored layout is no longer a RUN target.
+    The fact the shim keys on is `.scaffold/manifest.json` in the tree it would
+    run (an installed vendored project; `phasekit migrate` requires it), with
+    PHASEKIT_PROJECT_DIR unset. A phasekit checkout running its own tree — the
+    suite's vendored layout — carries no manifest and still runs."""
+
+    def setUp(self):
+        from _engine_files import copy_engine_files
+        self.tmp = Path(tempfile.mkdtemp(prefix="pk-vendored-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tree = self.tmp / "tree"
+        copy_engine_files(self.tree, ("scripts/run-until-done.sh",))
+        _git(self.tree, "init", "-q")
+
+    def run_loop(self, *args, env=None):
+        e = {k: v for k, v in os.environ.items() if k not in ("PHASEKIT_PROJECT_DIR", "PHASEKIT_ENGINE_DIR")}
+        e.update(env or {}, MAX_ITERATIONS="0", PHASEKIT_NO_UPDATE_CHECK="1")
+        return subprocess.run(["bash", str(self.tree / "scripts" / "run-until-done.sh"), *args],
+                              cwd=str(self.tree), capture_output=True, text=True, timeout=120, env=e)
+
+    def test_a_vendored_install_is_refused_naming_the_migration(self):
+        (self.tree / ".scaffold").mkdir()
+        (self.tree / ".scaffold" / "manifest.json").write_text('{"schema_version": 3, "files": []}\n')
+        for args in ((), ("verify",), ("scope",)):
+            with self.subTest(args=args):
+                r = self.run_loop(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("is a vendored phasekit project", r.stderr)
+                self.assertIn("`phasekit migrate --pin <tag>`", r.stderr)
+                self.assertEqual(r.stdout, "")
+
+    def test_a_tree_without_a_manifest_still_runs(self):
+        r = self.run_loop()
+        self.assertNotIn("vendored phasekit project", r.stderr)
+        self.assertNotIn("ModuleNotFoundError", r.stderr)
+
+    def test_a_pinned_project_carrying_a_manifest_is_not_refused(self):
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        _git(proj, "init", "-q")
+        (proj / ".scaffold").mkdir()
+        (proj / ".scaffold" / "manifest.json").write_text("{}\n")
+        r = self.run_loop(env={"PHASEKIT_PROJECT_DIR": str(proj)})
+        self.assertNotIn("vendored phasekit project", r.stderr)
+
+    def test_the_contract_declares_the_retirement(self):
+        m = json.loads((REPO_ROOT / "contracts" / "interface.json").read_text())
+        conv = {c["name"]: c for c in m["conventions"]}["vendored-run-target"]
+        self.assertTrue(conv["retired"].startswith("v1.0.0"))
+        self.assertIn(conv["marker"], (REPO_ROOT / "scripts" / "run-until-done.sh").read_text())
+        self.assertIn("vendored", m["exit_codes"]["scripts/run-until-done.sh"]["codes"]["2"])
 
 
 class ContainerSetupPinned(unittest.TestCase):
@@ -1251,6 +1348,37 @@ class PluginDispatcher(unittest.TestCase):
         r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok")
         self.assertEqual(r.returncode, 2)
         self.assertEqual(f.read_text(), "tok ok\n")
+
+    def test_under_the_loop_the_probe_requires_shfmt(self):
+        # C1 stage 3B (design 5.1): without a parser the guard refuses EVERY
+        # command under the loop — the two refusals alone would pass. The probe
+        # fails (run-phase.sh: exit 7, no model call) and names shfmt.
+        p = self.tmp / "probe-noparser"
+        p.mkdir()
+        f = self.tmp / "probe-noparser.out"
+        loop = {"PHASEKIT_ARTIFACTS_DIR": str(p / "artifacts"), "PHASEKIT_ITER_MARKER": str(p / "marker")}
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok",
+                      PHASEKIT_SHFMT="/nonexistent/shfmt", **loop)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(f.read_text().startswith("FAIL "), f.read_text())
+        self.assertIn("shfmt", f.read_text())
+        self.assertIn("phasekit guard probe: FAILED", r.stderr)
+        self.assertIn("shfmt", r.stderr)
+        # interactively (not under the loop) the parser is not required
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok",
+                      PHASEKIT_SHFMT="/nonexistent/shfmt")
+        self.assertEqual(f.read_text(), "tok ok\n")
+
+    def test_under_the_loop_the_probe_passes_with_shfmt(self):
+        from _layout import NEEDS_SHFMT, shfmt_available
+        if not shfmt_available():
+            self.skipTest(NEEDS_SHFMT)
+        p = self.tmp / "probe-parser"
+        p.mkdir()
+        f = self.tmp / "probe-parser.out"
+        loop = {"PHASEKIT_ARTIFACTS_DIR": str(p / "artifacts"), "PHASEKIT_ITER_MARKER": str(p / "marker")}
+        r = self.hook(p, "guard-probe", {}, PHASEKIT_GUARD_PROBE=str(f), PHASEKIT_GUARD_PROBE_TOKEN="tok", **loop)
+        self.assertEqual(f.read_text(), "tok ok\n", r.stderr)
 
     def test_the_probe_is_inert_without_its_variable(self):
         p = self.tmp / "probe2"

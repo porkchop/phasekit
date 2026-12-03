@@ -37,30 +37,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LOOP_SCRIPT = REPO_ROOT / "scripts" / "run-until-done.sh"
 PROMPT = REPO_ROOT / "CONTINUE_PROMPT.txt"
 
-SOURCE = LOOP_SCRIPT.read_text()
+# C1 stage 2: the loop is phasekit_core; these tests drive the PORTED
+# functions (wrapup.write_provisional_handoff, clear_provisional_handoff_on_exit,
+# promote_deadman_baton) in-process with the same fixtures and assertions
+# (docs/c1/STAGE2.md mapping table).
+import contextlib
+import inspect
+import io
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import loop as core_loop, wrapup as core_wrapup  # noqa: E402
+from phasekit_core.ctx import S, TRANSIENT_SIGNALS, HIDDEN_TRANSIENTS  # noqa: E402
 
 SIX_KEYS = {"stopped_at_phase", "in_flight", "verified", "next_step", "note", "ts"}
-
-
-def _extract(pattern_start, pattern_end):
-    lines = SOURCE.splitlines()
-    out, taking = [], False
-    for line in lines:
-        if not taking and re.match(pattern_start, line):
-            taking = True
-        if taking:
-            out.append(line)
-            if len(out) > 1 and re.match(pattern_end, line):
-                return "\n".join(out)
-    raise AssertionError(f"could not extract {pattern_start!r} from the loop")
-
-
-WRITE_FN = _extract(r"^write_provisional_handoff\(\) \{", r"^\}")
-CLEAR_FN = _extract(r"^clear_provisional_handoff_on_exit\(\) \{", r"^\}")
-PROMOTE_BLOCK = _extract(r"^# Dead-man promotion", r"^fi$")
-
-VERDICTS = ("project-complete.json phase-approval.json phase-update.json "
-            "phase-blocked.json scope-refusal.json light-escalation.json")
 
 
 class Fixture(unittest.TestCase):
@@ -71,17 +62,14 @@ class Fixture(unittest.TestCase):
         self.artifacts.mkdir()
         self.marker = self.tmp / "iter-marker"
 
-    def bash(self, body, marker_set=True):
-        prelude = [
-            f'ARTIFACTS_DIR="{self.artifacts}"',
-            'ITERATION_MODE="standard"',
-            f'VERDICT_ARTIFACTS=({VERDICTS})',
-        ]
-        if marker_set:
-            prelude.append(f'ITER_START_MARKER="{self.marker}"')
-        script = "\n".join(prelude) + "\n" + body
-        return subprocess.run(["bash", "-c", script],
-                              capture_output=True, text=True, timeout=30)
+    def call(self, fn, *args, marker_set=True):
+        S.ARTIFACTS_DIR = str(self.artifacts)
+        S.ITERATION_MODE = "standard"
+        S.ITER_START_MARKER = str(self.marker) if marker_set else ""
+        so, se = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            fn(*args)
+        return SimpleNamespace(returncode=0, stdout=so.getvalue(), stderr=se.getvalue())
 
     @property
     def interrupted(self):
@@ -94,7 +82,7 @@ class Fixture(unittest.TestCase):
 
 class WriteLeg(Fixture):
     def test_provisional_has_the_batons_six_keys_and_the_deadman_note(self):
-        result = self.bash(WRITE_FN + '\nwrite_provisional_handoff 3')
+        result = self.call(core_wrapup.write_provisional_handoff, 3)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(self.interrupted.read_text())
         self.assertEqual(set(data), SIX_KEYS)
@@ -104,14 +92,13 @@ class WriteLeg(Fixture):
 
     def test_provisional_never_touches_the_real_baton_slot(self):
         self.handoff.write_text('{"real": "baton"}')
-        self.bash(WRITE_FN + '\nwrite_provisional_handoff 1')
+        self.call(core_wrapup.write_provisional_handoff, 1)
         self.assertEqual(json.loads(self.handoff.read_text()), {"real": "baton"})
 
 
 class ClearLeg(Fixture):
     def _clear(self, marker_set=True):
-        return self.bash(CLEAR_FN + '\nclear_provisional_handoff_on_exit',
-                         marker_set=marker_set)
+        return self.call(core_wrapup.clear_provisional_handoff_on_exit, marker_set=marker_set)
 
     def test_fresh_verdict_removes_the_provisional(self):
         self.marker.touch()
@@ -146,7 +133,7 @@ class ClearLeg(Fixture):
 
 class PromoteLeg(Fixture):
     def _promote(self):
-        return self.bash(PROMOTE_BLOCK)
+        return self.call(core_wrapup.promote_deadman_baton)
 
     def test_survivor_is_promoted_into_the_baton_slot(self):
         self.interrupted.write_text('{"note": "dead-man ..."}')
@@ -171,26 +158,23 @@ class PromoteLeg(Fixture):
 
 class SourcePins(Fixture):
     def test_provisional_is_written_right_after_the_iteration_marker(self):
-        touch_at = SOURCE.index('touch "$ITER_START_MARKER"')
-        write_at = SOURCE.index('write_provisional_handoff "$iteration"')
+        src = inspect.getsource(core_loop._body)
+        touch_at = src.index("os.utime(S.ITER_START_MARKER, None)")
+        write_at = src.index("wrapup.write_provisional_handoff(iteration)")
         self.assertGreater(write_at, touch_at)
         self.assertLess(write_at - touch_at, 400,
                         "the provisional must be written at iteration start, "
                         "beside the marker it is scoped to")
 
     def test_the_exit_trap_is_registered(self):
-        # v0.13.0 folded the baton-clear into the loop's combined EXIT trap
-        # (one trap per shell; the deadline watchdog must be killed there
-        # too). The property this test protects is unchanged: the baton-clear
-        # runs on every normal exit.
-        self.assertIn("trap run_until_done_exit_trap EXIT", SOURCE)
-        trap_fn = _extract(r"^run_until_done_exit_trap\(\) \{", r"^\}")
-        self.assertIn("clear_provisional_handoff_on_exit", trap_fn)
+        # The baton-clear runs on every normal exit: main's `finally`.
+        main = inspect.getsource(core_loop.main)
+        self.assertIn("finally:\n        exit_trap()", main)
+        self.assertIn("clear_provisional_handoff_on_exit", inspect.getsource(core_loop.exit_trap))
 
     def test_the_provisional_is_a_hidden_transient(self):
-        for array in ("TRANSIENT_SIGNALS", "HIDDEN_TRANSIENTS"):
-            block = _extract(rf"^{array}=\(", r"^\)")
-            self.assertIn('"session-interrupted.json"', block, array)
+        for name, array in (("TRANSIENT_SIGNALS", TRANSIENT_SIGNALS), ("HIDDEN_TRANSIENTS", HIDDEN_TRANSIENTS)):
+            self.assertIn("session-interrupted.json", array, name)
 
     def test_orientation_prompt_explains_the_deadman_flavor(self):
         text = PROMPT.read_text()

@@ -1,294 +1,185 @@
 #!/usr/bin/env python3
-"""Tests for the require-verdict Stop hook (session-lifetime batch, item 1).
+"""The require-verdict Stop hook is RETIRED (C1 stage 3; design §1.1, §4.2).
 
-The incident being replayed: foundry-orchestrator runs 288/289/290 each did
-real, green work and committed nothing. Each ended its own turn while its own
-background work was still running — `claude -p` exits on the final response and
-takes every backgrounded task with it — so the loop found no artifact, exited 1
-with no retry, and left a growing dirty tree for the next session to inherit.
+The hook answered foundry-orchestrator runs 288/289/290 (2026-08-16): three
+sessions did real, green work, ended their own turn while background work
+still ran, wrote no verdict, and the loop exited 1 over a dirty tree. Its
+invariant — SILENCE IS NOT AN ALLOWED OUTCOME — stays; its mechanism moved:
 
-The missing invariant: a session may not stop without a verdict. Silence is not
-an allowed outcome.
+  * the verdict is the turn's STRUCTURED OUTPUT (run-phase.sh --json-schema),
+    reconciled with the artifact on disk (design §4.2 cases 1-3);
+  * a turn that ends with neither, on a dirty tree, gets ONE re-ask by
+    --resume in the same conversation whose prompt names the state-changing
+    moves the hook's message named (background work is dead; phase-update is
+    almost always right; phase-blocked is the honest exit), then exit 1 as
+    before (case 4).
 
-The hook is exercised directly (it is a shell script with an env-var contract),
-which is the level the three load-bearing properties live at:
-  (a) bounded      — at most N blocks per iteration, then it steps aside
-  (b) actionable   — every block names STATE-CHANGING moves, or it thrashes
-  (c) not fooled by a stale artifact from an earlier iteration
+So this module now pins the retirement (the hook is unwired everywhere, the
+file is a no-op, the counter and the limit are declared retired in the
+contract and gone from the loop's transient family) and the case-4 behaviour
+that replaces it. Mapping from the 29 tests of the hook (395cd98):
 
-Plus the property that keeps it out of everyone's way: inert outside the loop.
+  HappyPath (4), InertOutsideTheLoop (5)   -> stage 3 TheFileIsANoOp; stage 4
+                                              TheFileIsGone (dropped)
+  Blocking (7), StaleArtifacts... (3)      -> SilenceIsTheReask
+                                              (the moves the block named)
+  WiringTest.test_hook_parses/executable   -> TheFileIsGone (C1 stage 4: dropped)
+  WiringTest registration (3)              -> Unwired (template, own settings,
+                                              plugin, capabilities, probe)
+  WiringTest vocabulary/transient/cleanup  -> TheContractDeclaresTheRetirement
+  WiringTest prompt teaches the correction -> kept
 
 Run from the repo root: `python3 -m unittest tests.test_require_verdict_hook`
 """
 
+import inspect
 import json
 import os
 import shutil
 import subprocess
-import time
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
-from _layout import hook_argv
+
+try:
+    from test_run_until_done_v060 import LoopHarness, VERIFY_OK
+except ImportError:  # pragma: no cover
+    from tests.test_run_until_done_v060 import LoopHarness, VERIFY_OK
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / ".claude" / "hooks" / "require-verdict.sh"
-LOOP_SCRIPT = REPO_ROOT / "scripts" / "run-until-done.sh"
 SETTINGS_TEMPLATE = REPO_ROOT / "templates" / "settings.template.json"
+MANIFEST = REPO_ROOT / "contracts" / "interface.json"
+sys.path.insert(0, str(REPO_ROOT))
+from phasekit_core import ctx, hooks, loop, prompt  # noqa: E402
 
-BLOCK = 2          # exit code that blocks the stop
-ALLOW = 0
-
-# Kept in sync with the loop by test_vocabulary_matches_the_loop below.
-VERDICTS = ("project-complete.json phase-approval.json phase-update.json "
-            "phase-blocked.json scope-refusal.json light-escalation.json")
-
-
-class HookFixture(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(__import__("tempfile").mkdtemp(prefix="pk-verdict-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.artifacts = self.tmp / "artifacts"
-        self.artifacts.mkdir()
-        self.marker = self.tmp / "iter-marker"
-        self.marker.touch()
-
-    def env(self, **overrides):
-        env = dict(os.environ)
-        env.update({
-            "PHASEKIT_VERDICT_ARTIFACTS": VERDICTS,
-            "PHASEKIT_ARTIFACTS_DIR": str(self.artifacts),
-            "PHASEKIT_ITER_MARKER": str(self.marker),
-        })
-        for k, v in overrides.items():
-            if v is None:
-                env.pop(k, None)
-            else:
-                env[k] = v
-        return env
-
-    def run_hook(self, **overrides):
-        return subprocess.run(
-            hook_argv(HOOK),
-            input=json.dumps({"session_id": "x", "hook_event_name": "Stop"}),
-            capture_output=True, text=True, env=self.env(**overrides),
-        )
-
-    def write_artifact(self, name, fresh=True):
-        path = self.artifacts / name
-        path.write_text('{"ok": true}\n', encoding="utf-8")
-        if fresh:
-            # Ensure it is strictly newer than the marker even on coarse
-            # filesystem timestamps.
-            future = time.time() + 5
-            os.utime(path, (future, future))
-        else:
-            past = self.marker.stat().st_mtime - 60
-            os.utime(path, (past, past))
-        return path
-
-    @property
-    def counter(self):
-        return self.artifacts / ".stop-hook-blocks"
+VERDICTS = " ".join(ctx.VERDICT_ARTIFACTS)
+RETIRED = "v1.0.0 (C1, design 1.1)"
 
 
-class HappyPath(HookFixture):
-    def test_a_fresh_verdict_allows_the_stop(self):
-        self.write_artifact("phase-approval.json")
-        r = self.run_hook()
-        self.assertEqual(r.returncode, ALLOW, r.stderr)
-        self.assertEqual(r.stderr, "")
+class TheFileIsGone(unittest.TestCase):
+    """C1 stage 4 (design 5.1): the unwired no-op is DROPPED with the installer
+    fixtures that aged it (they age wrapup-nudge.sh now). A project whose own
+    settings still wire it is never blocked: a missing Stop-hook script is a
+    non-blocking error, `phasekit migrate` strips the wiring, and the plugin
+    dispatches the name to a no-op (Unwired, below). Replaces the stage-3
+    TheFileIsANoOp class (exit 0 whatever the environment)."""
 
-    def test_the_counter_file_is_never_created_on_a_healthy_session(self):
-        """The stated cost of the hook on the happy path."""
-        self.write_artifact("phase-update.json")
-        self.run_hook()
-        self.assertFalse(self.counter.exists())
+    def test_the_engine_no_longer_carries_it(self):
+        self.assertFalse(HOOK.exists())
+        tracked = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "--", str(HOOK)],
+                                 capture_output=True, text=True).stdout
+        self.assertEqual(tracked.strip(), "")
 
-    def test_every_verdict_kind_satisfies_the_hook(self):
-        for name in VERDICTS.split():
-            with self.subTest(artifact=name):
-                for f in self.artifacts.iterdir():
-                    f.unlink()
-                self.write_artifact(name)
-                self.assertEqual(self.run_hook().returncode, ALLOW)
+    def test_the_installer_no_longer_installs_it(self):
+        caps = (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("      - require-verdict\n", caps)
+        self.assertNotIn("  require-verdict:\n", caps)
 
-    def test_a_terminal_signal_that_is_not_a_phase_artifact_still_counts(self):
-        """scope-refusal and light-escalation are legitimate endings; blocking
-        on them would be the hook fighting the loop."""
-        self.write_artifact("scope-refusal.json")
-        self.assertEqual(self.run_hook().returncode, ALLOW)
+    def test_a_migrate_still_strips_old_wiring(self):
+        pin = (REPO_ROOT / "scripts" / "phasekit-pin.py").read_text(encoding="utf-8")
+        self.assertRegex(pin, r'ENGINE_HOOKS = \([^)]*"require-verdict"')
 
 
-class InertOutsideTheLoop(HookFixture):
-    """An interactive `claude` session has no iteration and no verdict to give.
-    Blocking one would break phasekit's standing rule that ordinary direct work
-    must not be made cumbersome."""
-
-    def test_no_vocabulary_means_no_opinion(self):
-        r = self.run_hook(PHASEKIT_VERDICT_ARTIFACTS=None)
-        self.assertEqual(r.returncode, ALLOW)
-        self.assertEqual(r.stderr, "")
-
-    def test_no_artifacts_dir_means_no_opinion(self):
-        r = self.run_hook(PHASEKIT_ARTIFACTS_DIR=None)
-        self.assertEqual(r.returncode, ALLOW)
-
-    def test_no_marker_means_no_opinion(self):
-        r = self.run_hook(PHASEKIT_ITER_MARKER=None)
-        self.assertEqual(r.returncode, ALLOW)
-
-    def test_a_marker_path_that_does_not_exist_means_no_opinion(self):
-        self.marker.unlink()
-        self.assertEqual(self.run_hook().returncode, ALLOW)
-
-    def test_an_unwritable_artifacts_dir_cannot_wedge_the_session(self):
-        """Cannot count => cannot bound => must not block."""
-        if os.geteuid() == 0:
-            self.skipTest("root writes through mode bits (verify-in-container runs 0:0 rootless)")
-        self.artifacts.chmod(0o500)
-        self.addCleanup(self.artifacts.chmod, 0o700)
-        r = self.run_hook()
-        self.assertEqual(r.returncode, ALLOW, r.stderr)
-
-
-class Blocking(HookFixture):
-    def test_no_verdict_blocks_the_stop(self):
-        r = self.run_hook()
-        self.assertEqual(r.returncode, BLOCK)
-
-    def test_the_message_names_state_changing_actions(self):
-        """A hook that only says 'you cannot stop' leaves the agent no move
-        except stopping again — same silent failure at 3x the cost."""
-        r = self.run_hook()
-        msg = r.stderr
-        # The specific correction the incident needed.
-        self.assertIn("killed the moment this turn ends", msg)
-        self.assertIn("FOREGROUND", msg)
-        # The move that was available to all three failed sessions.
-        self.assertIn("phase-update.json", msg)
-        self.assertIn("the loop continues", msg)
-        # The honest exit.
-        self.assertIn("phase-blocked.json", msg)
-
-    def test_it_is_bounded_and_then_steps_aside(self):
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-        r = self.run_hook()
-        self.assertEqual(r.returncode, ALLOW, "the hook must be a prompt, not a cage")
-        self.assertIn("releasing the session", r.stderr)
-
-    def test_the_bound_is_configurable_and_still_bounded(self):
-        r = self.run_hook(PHASEKIT_STOP_BLOCK_LIMIT="1")
-        self.assertEqual(r.returncode, BLOCK)
-        self.assertEqual(self.run_hook(PHASEKIT_STOP_BLOCK_LIMIT="1").returncode, ALLOW)
-
-    def test_a_garbage_bound_falls_back_to_the_default(self):
-        for _ in range(2):
-            self.assertEqual(self.run_hook(PHASEKIT_STOP_BLOCK_LIMIT="lots").returncode, BLOCK)
-        self.assertEqual(self.run_hook(PHASEKIT_STOP_BLOCK_LIMIT="lots").returncode, ALLOW)
-
-    def test_a_corrupt_counter_does_not_unbound_it(self):
-        self.counter.write_text("not-a-number\n", encoding="utf-8")
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-        self.assertEqual(self.run_hook().returncode, ALLOW)
-
-    def test_writing_a_verdict_after_a_block_allows_the_stop(self):
-        """The intended arc: blocked, agent complies, session ends properly."""
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-        self.write_artifact("phase-update.json")
-        self.assertEqual(self.run_hook().returncode, ALLOW)
-
-
-class StaleArtifactsDoNotSatisfyIt(HookFixture):
-    """phase-approval.json persists across iterations as the durable record of
-    the last approved phase. A hook fooled by it would be inert exactly when it
-    is needed — the same 'predates this iteration' trap the loop's own
-    no-artifact message already warns about."""
-
-    def test_a_stale_approval_does_not_count(self):
-        self.write_artifact("phase-approval.json", fresh=False)
-        self.assertEqual(self.run_hook().returncode, BLOCK)
-
-    def test_a_stale_artifact_of_every_kind_does_not_count(self):
-        for name in VERDICTS.split():
-            with self.subTest(artifact=name):
-                for f in self.artifacts.iterdir():
-                    f.unlink()
-                self.write_artifact(name, fresh=False)
-                self.assertEqual(self.run_hook().returncode, BLOCK)
-
-    def test_a_fresh_artifact_beside_a_stale_one_counts(self):
-        self.write_artifact("phase-approval.json", fresh=False)
-        self.write_artifact("phase-update.json", fresh=True)
-        self.assertEqual(self.run_hook().returncode, ALLOW)
-
-
-class WiringTest(unittest.TestCase):
-    def test_hook_parses(self):
-        r = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_hook_is_executable(self):
-        self.assertTrue(os.access(HOOK, os.X_OK), "hooks must ship executable")
-
-    def test_vocabulary_matches_the_loop(self):
-        """The hook reads the vocabulary from the loop rather than restating
-        it, so they cannot disagree about what an ending is. This pins the
-        constant this test file uses against the loop's array."""
-        text = LOOP_SCRIPT.read_text(encoding="utf-8")
-        block = text.split("VERDICT_ARTIFACTS=(", 1)[1].split(")", 1)[0]
-        loop_list = [ln.strip().strip('"') for ln in block.strip().splitlines()]
-        self.assertEqual(loop_list, VERDICTS.split())
-        # And it is exported under the name the hook reads.
-        self.assertIn('export PHASEKIT_VERDICT_ARTIFACTS="${VERDICT_ARTIFACTS[*]}"', text)
-        self.assertIn('export PHASEKIT_ARTIFACTS_DIR="$ARTIFACTS_DIR"', text)
-        self.assertIn('export PHASEKIT_ITER_MARKER="$ITER_START_MARKER"', text)
-
-    def test_the_hook_does_not_restate_the_vocabulary(self):
-        """A second copy of the list is the drift this design avoids."""
-        hook_text = HOOK.read_text(encoding="utf-8")
-        for name in ("project-complete.json", "scope-refusal.json",
-                     "light-escalation.json"):
-            self.assertNotIn(name, hook_text)
-
-    def test_the_counter_is_a_registered_transient(self):
-        """It must never be committed and must not dirty `git status`."""
-        text = LOOP_SCRIPT.read_text(encoding="utf-8")
-        transient = text.split("TRANSIENT_SIGNALS=(", 1)[1].split(")", 1)[0]
-        hidden = text.split("HIDDEN_TRANSIENTS=(", 1)[1].split(")", 1)[0]
-        self.assertIn(".stop-hook-blocks", transient)
-        self.assertIn(".stop-hook-blocks", hidden)
-
-    def test_the_counter_is_cleared_at_iteration_start(self):
-        """The block budget is per-iteration; a stale counter would make the
-        hook inert for the rest of the session."""
-        text = LOOP_SCRIPT.read_text(encoding="utf-8")
-        cleanup = text.split("cleanup_artifacts() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn(".stop-hook-blocks", cleanup)
-
-    def test_the_hook_is_registered_in_the_settings_template(self):
+class Unwired(unittest.TestCase):
+    def test_no_settings_template_wires_a_stop_hook(self):
         settings = json.loads(SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
-        stop = settings["hooks"]["Stop"]
-        commands = [h["command"] for entry in stop for h in entry["hooks"]]
-        self.assertIn("./.claude/hooks/require-verdict.sh", commands)
+        self.assertNotIn("Stop", settings["hooks"])
+        self.assertNotIn("require-verdict", SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
 
     def test_the_scaffolds_own_settings_match_the_template(self):
         own = (REPO_ROOT / ".claude" / "settings.json").read_bytes()
         self.assertEqual(own, SETTINGS_TEMPLATE.read_bytes())
 
-    def test_the_hook_is_registered_in_capabilities_and_the_default_profile(self):
-        caps = (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text(
-            encoding="utf-8")
-        self.assertIn(".claude/hooks/require-verdict.sh", caps)
-        include_hooks = caps.split("include_hooks:", 1)[1].split("include_scripts:", 1)[0]
-        self.assertIn("- require-verdict", include_hooks)
+    def test_the_plugin_wires_no_stop_hook_and_dispatches_the_name_to_nothing(self):
+        plug = json.loads((REPO_ROOT / "plugin" / "hooks" / "hooks.json").read_text())["hooks"]
+        self.assertNotIn("Stop", plug)
+        self.assertNotIn("require-verdict", json.dumps(plug))
+        self.assertIn("require-verdict", hooks.RETIRED_HOOKS)
+        self.assertNotIn("require-verdict", hooks.HOOK_NAMES)
+        p = Path(tempfile.mkdtemp(prefix="pk-verdict-disp-"))
+        self.addCleanup(shutil.rmtree, p, True)
+        (p / ".phasekit-version").write_text("v0.19.0\n")
+        r = subprocess.run(["bash", str(REPO_ROOT / "plugin" / "hooks" / "run-hook.sh"), "require-verdict"],
+                           input="{}", capture_output=True, text=True, cwd=str(p), timeout=30,
+                           env=dict(os.environ, CLAUDE_PROJECT_DIR=str(p), PHASEKIT_ARTIFACTS_DIR=str(p),
+                                    PHASEKIT_ITER_MARKER=str(p / "m"), PHASEKIT_VERDICT_ARTIFACTS=VERDICTS))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
 
-    def test_the_prompt_teaches_the_correction_before_the_hook_has_to(self):
-        prompt = (REPO_ROOT / "CONTINUE_PROMPT.txt").read_text(encoding="utf-8")
-        self.assertIn("BACKGROUND WORK DIES WITH YOUR TURN", prompt)
-        self.assertIn("phase-update.json", prompt)
+    def test_the_guard_probe_no_longer_requires_it(self):
+        self.assertNotIn("Stop", [ev for ev, _ in hooks.PROBE_WIRING])
+        self.assertNotIn("require-verdict", (REPO_ROOT / "scripts" / "run-phase.sh").read_text())
+
+    def test_capabilities_mark_it_retired(self):
+        caps = (REPO_ROOT / "capabilities" / "project-capabilities.yaml").read_text(encoding="utf-8")
+        entry = caps.split("  # require-verdict (.claude/hooks/require-verdict.sh)", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("RETIRED (C1 stage 3", entry)
+        self.assertIn("DROPPED (C1 stage 4", entry)
+
+    def test_the_prompt_teaches_the_correction_before_the_loop_has_to(self):
+        text = (REPO_ROOT / "CONTINUE_PROMPT.txt").read_text(encoding="utf-8")
+        self.assertIn("BACKGROUND WORK DIES WITH YOUR TURN", text)
+        self.assertIn("phase-update.json", text)
+
+
+class TheContractDeclaresTheRetirement(unittest.TestCase):
+    def setUp(self):
+        self.m = json.loads(MANIFEST.read_text())
+
+    def test_the_three_entries_are_declared_retired_with_the_version(self):
+        env = {e["name"]: e for e in self.m["env"]}
+        art = {a["name"]: a for a in self.m["artifacts"]}
+        for entry in (env["PHASEKIT_STOP_BLOCK_LIMIT"], art[".stop-hook-blocks"],
+                      self.m["exit_codes"][".claude/hooks/require-verdict.sh"]):
+            with self.subTest(entry=entry.get("name", "exit codes")):
+                self.assertTrue(entry.get("retired", "").startswith(RETIRED), entry)
+
+    def test_the_counter_left_the_transient_family_and_cleanup_still_removes_a_leftover(self):
+        self.assertNotIn(".stop-hook-blocks", ctx.TRANSIENT_SIGNALS)
+        self.assertNotIn(".stop-hook-blocks", ctx.HIDDEN_TRANSIENTS)
+        self.assertIn('S.art(".stop-hook-blocks")', inspect.getsource(loop.cleanup_artifacts))
+
+    def test_the_loop_still_names_the_verdict_set(self):
+        # was test_vocabulary_matches_the_loop: the set is ctx's, exported
+        # under the name the contract declares (design 4.2 keeps it).
+        self.assertEqual(VERDICTS.split(), list(ctx.VERDICT_ARTIFACTS))
+        self.assertIn('os.environ["PHASEKIT_VERDICT_ARTIFACTS"] = " ".join(VERDICT_ARTIFACTS)',
+                      inspect.getsource(loop))
+
+
+class SilenceIsTheReask(LoopHarness):
+    """Design §4.2 case 4, replayed on the incident's shape: real work in the
+    tree, a turn that ends with neither the artifact nor the structured
+    verdict."""
+
+    def setUp(self):
+        super().setUp()
+        self._write("scripts/phasekit-verify.sh", VERIFY_OK, executable=True)
+
+    def test_the_reask_names_the_moves_the_hook_named(self):
+        text = prompt.VERDICT_REASK_PROMPT
+        self.assertIn("already dead. Do not wait for it", text)      # background work died with the turn
+        self.assertIn("artifacts/phase-update.json", text)            # the move all three sessions had
+        self.assertIn("Almost always right", text)
+        self.assertIn("artifacts/phase-blocked.json", text)           # the honest exit
+
+    def test_one_reask_by_resume_and_its_update_lands(self):
+        scenario = ('echo "work $CALL_N" >> src.txt\n'
+                    'if [ "$CALL_N" = 2 ]; then jq -n \'{suggested_commit_message: "phase-1: step"}\' '
+                    '> artifacts/phase-update.json; fi\n')
+        r = self._run_loop(scenario, env={"MAX_ITERATIONS": "1"})
+        out = r.stdout + r.stderr
+        self.assertEqual(self._calls(), 2, out)
+        self.assertIn("mode=continue", self._stub_log()[1], "the re-ask resumes the run's conversation")
+        self.assertIn("already dead. Do not wait for it", self._prompt(2))
+        self.assertIn("phase-1: step", self._messages(), out)
+
+    def test_silence_twice_is_exit_1_as_before(self):
+        r = self._run_loop('echo "work $CALL_N" >> src.txt\n', env={"MAX_ITERATIONS": "1"})
+        self.assertEqual(self._calls(), 2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

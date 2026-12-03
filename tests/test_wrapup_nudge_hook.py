@@ -40,6 +40,40 @@ NUDGE = 2  # exit code whose stderr PostToolUse surfaces to the model
 QUIET = 0
 
 
+def _core():
+    """C1 stage 3B: the ported loop's bridge (tests/_core_bridge.py)."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _core_bridge
+    return _core_bridge
+
+
+def _cleanup_artifacts(test, *names):
+    """Run the ported loop.cleanup_artifacts over a scratch repo holding the
+    named artifacts (paths under artifacts/); returns the repo root."""
+    root = Path(tempfile.mkdtemp(prefix="pk-nudge-cleanup-"))
+    test.addCleanup(shutil.rmtree, root, True)
+    (root / "artifacts" / "logs").mkdir(parents=True)
+    for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t"),
+                 ("config", "user.name", "t"), ("commit", "-q", "--allow-empty", "-m", "i")):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    for n in names:
+        (root / "artifacts" / n).write_text("1\n")
+    r = _core().call_core("loop.cleanup_artifacts", cwd=root)
+    test.assertEqual(r.returncode, 0, r.stderr)
+    return root
+
+
+def _assert_cleanup_at_iteration_start(test):
+    """The loop runs cleanup_artifacts at every iteration's start, before the
+    iteration marker the hooks compare against is re-stamped."""
+    body = _core().core_src("loop._body")
+    start = body.index('out("=== Iteration %d ===" % iteration)')
+    clean = body.index("cleanup_artifacts()", start)
+    test.assertLess(clean, body.index("os.utime(S.ITER_START_MARKER, None)", start))
+    test.assertLess(clean - start, 200)
+
+
 class HookFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="pk-nudge-"))
@@ -292,19 +326,22 @@ class SessionClock(HookFixture):
         self.assertIn("phase-update.json", result.stderr)
 
     def test_the_loop_clears_the_cadence_markers_at_iteration_start(self):
-        self.assertIn('rm -f "$ARTIFACTS_DIR"/logs/.clock-last.*', LOOP_SCRIPT.read_text())
+        # C1 stage 3B: loop.cleanup_artifacts, driven; the loop runs it at
+        # every iteration's start.
+        root = _cleanup_artifacts(self, "logs/.clock-last.main", "logs/.clock-last.a792fdc7043f0daaf")
+        self.assertEqual(sorted((root / "artifacts" / "logs").glob(".clock-last.*")), [])
+        _assert_cleanup_at_iteration_start(self)
 
     def test_the_loop_exports_the_take_control_point_before_its_env_snapshot(self):
         # The export lives in arm_deadline_watchdog; what matters is that the
         # loop CALLS it before it snapshots its environment (a later export
         # would make every model `phasekit verify` non-reusable).
-        text = LOOP_SCRIPT.read_text()
-        arm_body = text[text.index("arm_deadline_watchdog() {"):]
-        arm_body = arm_body[:arm_body.index("\n}\n")]
-        self.assertIn('export PHASEKIT_TAKE_CONTROL_SECONDS="$ty"', arm_body)
-        tail = text[text.index("\ntrap run_until_done_exit_trap EXIT"):]
-        self.assertLess(tail.index('arm_deadline_watchdog "$SESSION_DEADLINE"'),
-                        tail.index('\nwrite_loop_env_snapshot || true'))
+        core = _core()
+        arm_body = core.core_src("watchdog.arm_deadline_watchdog")
+        self.assertIn('os.environ["PHASEKIT_TAKE_CONTROL_SECONDS"] = str(ty)', arm_body)
+        body = core.core_src("loop._body")
+        self.assertLess(body.index("watchdog.arm_deadline_watchdog(int(S.SESSION_DEADLINE))"),
+                        body.index("\n    write_loop_env_snapshot()"))
 
 
 class RegistrationSync(unittest.TestCase):
@@ -329,18 +366,16 @@ class RegistrationSync(unittest.TestCase):
                               f"{path}:{event}")
 
     def test_loop_clears_the_marker_at_iteration_start(self):
-        source = LOOP_SCRIPT.read_text()
-        # Beside the stop-hook counter, on the same lifecycle — one clearing
-        # site, not a parallel mechanism. Anchored on the rm statements
-        # themselves (comments mention both names elsewhere).
-        counter_rm = source.index('rm -f "$ARTIFACTS_DIR/.stop-hook-blocks"')
-        marker_rm = source.index('rm -f "$ARTIFACTS_DIR/.wrapup-nudge-sent"')
-        self.assertLess(abs(marker_rm - counter_rm), 600,
-                        "the two hook budgets should share one clearing site")
-        # v0.18.0: the per-subagent markers and repeat clocks, same site
-        agents_rm = source.index('rm -f "$ARTIFACTS_DIR"/logs/.wrapup-nudge-*')
-        self.assertLess(abs(agents_rm - marker_rm), 300)
-
+        # C1 stage 3B: loop.cleanup_artifacts, driven. Beside the (retired)
+        # stop-hook counter, on the same lifecycle — one clearing site, not a
+        # parallel mechanism; v0.18.0: the per-subagent markers, same site.
+        root = _cleanup_artifacts(self, ".wrapup-nudge-sent", ".stop-hook-blocks",
+                                  "logs/.wrapup-nudge-a792fdc7043f0daaf")
+        for rel in (".wrapup-nudge-sent", ".stop-hook-blocks", "logs/.wrapup-nudge-a792fdc7043f0daaf"):
+            self.assertFalse((root / "artifacts" / rel).exists(), rel)
+        self.assertIn('rm_f(S.art(".stop-hook-blocks"), S.art(".wrapup-nudge-sent"))',
+                      _core().core_src("loop.cleanup_artifacts"))
+        _assert_cleanup_at_iteration_start(self)
 
 if __name__ == "__main__":
     unittest.main()

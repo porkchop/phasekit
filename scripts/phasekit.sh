@@ -48,6 +48,9 @@
 #                                 composed by the same harness as verify --in-runner; it
 #                                 commits, so it refuses while a container works on the
 #                                 tree. Served by this CLI (scripts/phasekit-pin.py land-runner)
+#   phasekit land [--tier fast|full]  (C1) inside a loop turn: the LOOP runs this
+#                                 project's gate over the tree exactly as its landing
+#                                 will (footprint rule, memo on green, the breaker on red)
 #   phasekit launch-argv --role R --name N [--mount SRC:DST[:ro]] [--credentials none|ro|rw]
 #                        [--env NAME] [--set NAME=VALUE] [--add-host H] [--workdir D]
 #                        [--entrypoint E] [--json] -- CMD...
@@ -415,7 +418,7 @@ case "$verb" in
     shift
     name="${1:-}"
     if [[ ! "$name" =~ ^[a-z][a-z-]*$ ]]; then
-      echo "phasekit hook: usage: phasekit hook <name> (deny-dangerous-commands, require-verdict, wrapup-nudge)" >&2
+      echo "phasekit hook: usage: phasekit hook <name> (deny-dangerous-commands, wrapup-nudge)" >&2
       exit 2
     fi
     root="$(pk_project_root)"
@@ -469,7 +472,20 @@ case "$verb" in
         exec "${PIN[@]}" land-runner "${@:2}"
       fi
     done
-    echo "phasekit land: only \`phasekit land --in-runner\` is offered (the loop's recovery-only pass in the runner image)" >&2
+    # C1 (design §4.3): inside a loop turn, `phasekit land` asks the LOOP to
+    # run the project gate over this tree (the loop serves the request from
+    # artifacts/logs/land/ and the landing reuses a green verdict). Outside a
+    # turn the loop's client says so and exits 2.
+    if [[ -n "${PHASEKIT_LAND_DIR:-}" ]]; then
+      shift
+      project_root="$(require_project land)"
+      engine="$(pk_engine_for "$project_root")"
+      if [[ "$engine" == "$project_root" ]]; then
+        exec bash "$project_root/scripts/run-until-done.sh" land "$@"
+      fi
+      PHASEKIT_PROJECT_DIR="$project_root" exec bash "$engine/scripts/run-until-done.sh" land "$@"
+    fi
+    echo "phasekit land: only \`phasekit land --in-runner\` is offered outside a loop turn (the loop's recovery-only pass in the runner image); inside a turn \`phasekit land\` runs the project gate through the loop" >&2
     exit 2
     ;;
   verify|scope)

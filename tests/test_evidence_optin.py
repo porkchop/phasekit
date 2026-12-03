@@ -54,7 +54,13 @@ class EvidenceFilesEnabled(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
 
     def enabled(self, **env):
-        script = f'ROOT_DIR="{self.root}"\n' + _extract("evidence_files_enabled") + "\nevidence_files_enabled"
+        # C1 stage 2: the ported commit.evidence_files_enabled, through the
+        # bridge (tests/_core_bridge.py), in the same scratch tree.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _core_bridge import bash_prelude
+        script = (f'ROOT_DIR="{self.root}"\ncd "{self.root}"\n'
+                  + bash_prelude({"evidence_files_enabled": "commit.evidence_files_enabled"}) + "\nevidence_files_enabled")
         e = {k: v for k, v in os.environ.items() if not k.startswith("PHASEKIT_")}
         e.update(env)
         return subprocess.run(["bash", "-c", script], env=e, capture_output=True).returncode == 0

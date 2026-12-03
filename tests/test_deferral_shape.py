@@ -226,17 +226,24 @@ class DeferralShape(unittest.TestCase):
     def test_the_refusal_precedes_the_gate_and_uses_the_repair_channel(self):
         # structural pin: inside _commit_from_artifact, after the
         # substantive-change gate and before run_verify_gate
-        src = H.LOOP_SCRIPT.read_text()
-        body = src[src.index("\n_commit_from_artifact() {"):]
-        body = body[:body.index("\n}\n")]
-        i_shape = body.index("deferral_shape_refusals")
+        # C1 stage 2: judged on phasekit_core (commit._commit_from_artifact
+        # runs refusals.landing_refusals(), whose first pair is this check).
+        import inspect
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from phasekit_core import commit as core_commit, refusals as core_refusals
+        body = inspect.getsource(core_commit._commit_from_artifact)
+        i_shape = body.index("refusals.landing_refusals()")
         self.assertLess(body.index("No substantive change staged"), i_shape)
-        self.assertLess(i_shape, body.index("if ! run_verify_gate; then"))
-        seg = body[i_shape:body.index("if ! run_verify_gate; then")]
-        self.assertIn("record_deferral_shape_refusal", seg)
-        self.assertIn("unstage_verdicts_after_refusal", seg)
-        helper = src[src.index("\nrecord_deferral_shape_refusal() {"):]
-        self.assertIn("record_commit_refusal", helper[:helper.index("\n}\n")])
+        self.assertLess(i_shape, body.index("if not gate.run_verify_gate():"))
+        seg = body[i_shape:body.index("if not gate.run_verify_gate():")]
+        self.assertIn("record(bad)", seg)
+        self.assertIn("return _refuse()", seg)
+        self.assertIn("unstage_verdicts_after_refusal", inspect.getsource(core_commit._refuse))
+        chain = inspect.getsource(core_refusals.landing_refusals)
+        self.assertLess(chain.index("(deferral_shape_refusals, record_deferral_shape_refusal)"), chain.index("roadmap_open_refusals"))
+        self.assertIn("_record(", inspect.getsource(core_refusals.record_deferral_shape_refusal))
+        self.assertIn("record_commit_refusal", inspect.getsource(core_refusals._record))
 
 
 class LedgerAdvisory(unittest.TestCase):

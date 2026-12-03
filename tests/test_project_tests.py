@@ -35,6 +35,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
+from _core_bridge import declared_text  # C1: a shim's declaring text is its module's
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL = REPO_ROOT / "scripts" / "phasekit-surface.py"
@@ -428,7 +429,7 @@ class PinnedCheckAndMigrate(EO.EngineFixture):
 
 class TheLoopRecordsIt(unittest.TestCase):
     def _repo(self, files):
-        repo = H.Repo(squash=False)
+        repo = H.Repo(squash=False, pinned=True)  # C1 (D-C1-2): a manifest-bearing tree runs only pinned
         self.addCleanup(repo.cleanup)
         repo.layout.put("scripts/phasekit-surface.py", src=TOOL)
         repo.write(".scaffold/manifest.json", manifest(["scripts/run-until-done.sh", "scripts/phasekit-surface.py"]))
@@ -459,8 +460,13 @@ class TheLoopRecordsIt(unittest.TestCase):
         self.assertEqual(state.get("process_reads"), [])
 
     def test_the_record_is_carried_across_pass_starts(self):
-        loop = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        self.assertIn("process_reads: (.process_reads // null), process_reads_at: (.process_reads_at // null)", loop)
+        # C1: journal.boundary_begin carries both fields across pass starts
+        import inspect, sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import journal as core_journal
+        src = inspect.getsource(core_journal.boundary_begin)
+        self.assertIn('"process_reads": jsonio.alt(cur.get("process_reads"), None)', src)
+        self.assertIn('"process_reads_at": jsonio.alt(cur.get("process_reads_at"), None)', src)
 
 
 class TheContractAndTheRule(unittest.TestCase):
@@ -473,7 +479,7 @@ class TheContractAndTheRule(unittest.TestCase):
         self.assertEqual(conv["marker"], "A project's tests test the project")
         for rel in conv["declared_in"]:
             with self.subTest(file=rel):
-                self.assertIn(conv["marker"], (REPO_ROOT / rel).read_text())
+                self.assertIn(conv["marker"], declared_text(rel))
 
     def test_the_completion_records_keys_name_its_phase(self):
         pc = {a["name"]: a for a in json.loads(CONTRACT.read_text())["artifacts"]}["project-complete.json"]

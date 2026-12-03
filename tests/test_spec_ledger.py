@@ -23,6 +23,7 @@ Pinned here:
 Run from the repo root: python3 -m unittest tests.test_spec_ledger
 """
 
+import sys
 import importlib.util
 import json
 import os
@@ -397,11 +398,13 @@ class LoopLanding(unittest.TestCase):
     def test_the_last_resort_commit_keeps_a_bad_ledger_out(self):
         # structural: the watchdog's wip stages with `git add -A` and must run
         # the keep-out right after (a kill scenario is the boundary suite's)
-        text = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text()
-        fn = text[text.index("deadline_lastresort_commit() {"):]
-        fn = fn[:fn.index("\n}\n")]
-        add = fn.index("git add -A 2>/dev/null || { sleep 2; continue; }")
-        self.assertIn("keep_bad_ledger_out", fn[add:add + 400])
+        # C1: read from the ported wrapup.deadline_lastresort_commit
+        import inspect
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import wrapup as core_wrapup
+        fn = inspect.getsource(core_wrapup.deadline_lastresort_commit)
+        add = fn.index('if not git_ok("add", "-A"):')
+        self.assertIn("refusals.keep_bad_ledger_out()", fn[add:add + 200])
 
     def test_phasekit_verify_is_red_without_running_the_gate(self):
         repo = self._repo()

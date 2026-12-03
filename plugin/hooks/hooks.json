@@ -1,5 +1,5 @@
 {
-  "description": "phasekit's hooks: the same (event, matcher, hook) set as templates/settings.template.json (tests/test_engine_outside.py pins it), plus the loop's guard probe on UserPromptSubmit (inert unless PHASEKIT_GUARD_PROBE is set).",
+  "description": "phasekit's hooks: the same (event, matcher, hook) set as templates/settings.template.json (tests/test_engine_outside.py pins it), plus the loop's guard probe on UserPromptSubmit (inert unless PHASEKIT_GUARD_PROBE is set). C1 stage 3: one module (phasekit_core/hooks.py) behind run-hook.sh; the Stop hook (require-verdict) is retired.",
   "hooks": {
     "PreToolUse": [
       {
@@ -16,16 +16,6 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" wrapup-nudge"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" require-verdict"
           }
         ]
       }

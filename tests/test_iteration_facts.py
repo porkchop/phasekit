@@ -612,23 +612,18 @@ class ReviewRound4(unittest.TestCase):
         self.assertTrue(repo.artifact("phase-approval.json").exists())
 
 
-def _all_functions():
-    """Every top-level function and the two signal arrays of the shipped loop,
-    for driving the kill path by hand (review round 5's repro shape)."""
-    src = (REPO_ROOT / "scripts" / "run-until-done.sh").read_text().split("\n")
-    out, i = [], 0
-    import re as _re
-    while i < len(src):
-        line = src[i]
-        if _re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\) \{", line) or _re.match(r"^(TRANSIENT_SIGNALS|HIDDEN_TRANSIENTS)=\(", line):
-            j = i
-            while src[j] not in ("}", ")"):
-                j += 1
-            out += src[i:j + 1]
-            i = j + 1
-            continue
-        i += 1
-    return "\n".join(out)
+# C1 stage 3: ReviewRound5 drove every bash function of the loop in one
+# script (_all_functions); it now drives the PORTED functions (gate.py,
+# wrapup.py) the same way, in a fresh python with the package importable.
+_CORE_PRE = """
+import sys, os, json
+sys.path.insert(0, %r)
+from phasekit_core import gate, wrapup, jsonio
+from phasekit_core.ctx import S
+d = os.getcwd()
+S.ROOT_DIR, S.ARTIFACTS_DIR, S.ENGINE_DIR, S.SQUASH_TARGET = d, d + "/artifacts", os.environ["PK_ENGINE_DIR"], ""
+S.WRAPUP_SENTINEL, S.VERIFY_MAX_ATTEMPTS = d + "/artifacts/wrapup-requested", 3
+""" % str(REPO_ROOT)
 
 
 class ReviewRound5(unittest.TestCase):
@@ -647,37 +642,47 @@ class ReviewRound5(unittest.TestCase):
         run("git", "add", "-A"); run("git", "commit", "-qm", "base")
         return d
 
-    def _script(self, d, body):
-        return "\n".join([
-            "set -uo pipefail", f'ENGINE_DIR="{engine_dir_for(d)}"', f'ROOT_DIR="{d}"', f'ARTIFACTS_DIR="{d}/artifacts"', 'SQUASH_TARGET=""',
-            f'WRAPUP_SENTINEL="{d}/artifacts/wrapup-requested"', f'BOUNDARY_STATE_FILE="{d}/artifacts/boundary-state.json"',
-            _all_functions(), "GATE_FOOTPRINT_RULE=r; GATE_FOOTPRINT_RECIPE=r; VERIFY_MAX_ATTEMPTS=3",
-            f'cd "{d}"',
-            "echo work >> src.txt",
-            """echo '{"phase":"2","summary":"new","suggested_commit_message":"phase 2"}' > artifacts/phase-approval.json""",
-            "git add -A",
-            "fpb=$(mktemp); gate_status_snapshot $fpb; gate_pending_record $fpb cmd lbl",
-            "deadline_lastresort_commit kill >/dev/null 2>&1",
-            body])
+    def _py(self, d, code):
+        import sys
+        e = dict(os.environ, PK_ENGINE_DIR=str(engine_dir_for(d)))
+        return subprocess.run([sys.executable, "-B", "-c", _CORE_PRE + code], cwd=d, env=e,
+                              capture_output=True, text=True, timeout=120)
 
-    def _bash(self, script):
-        import tempfile, os
-        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
-            f.write(script)
-        self.addCleanup(os.unlink, f.name)
-        return subprocess.run(["bash", f.name], capture_output=True, text=True, timeout=120)
+    def _killed_inside_the_gate(self, d):
+        """The session: work staged, the loop's gate started (its
+        before-snapshot recorded as pending), then the watchdog's kill path
+        runs. Returns the before-snapshot (as the gate held it)."""
+        (d / "src.txt").write_text("base\nwork\n")
+        (d / "artifacts" / "phase-approval.json").write_text('{"phase":"2","summary":"new","suggested_commit_message":"phase 2"}\n')
+        subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+        r = self._py(d, """
+fpb = gate.gate_status_snapshot()
+assert fpb is not None
+gate.gate_pending_record(fpb, "cmd", "lbl")
+print("__fpb__" + json.dumps(fpb))
+sys.stdout.flush()
+wrapup.deadline_lastresort_commit("kill")
+""")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.split("__fpb__", 1)[1].split("\n", 1)[0])
 
     def test_the_settle_never_reverts_the_sessions_approval(self):
         d = self._setup()
-        r = self._bash(self._script(d, "gate_settle_pending >/dev/null 2>&1; cat artifacts/phase-approval.json"))
-        self.assertIn('"phase":"2"', r.stdout, r.stdout + r.stderr)
+        self._killed_inside_the_gate(d)
+        # the next start settles the dead gate's footprint
+        r = self._py(d, "gate.gate_settle_pending()\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('"phase":"2"', (d / "artifacts" / "phase-approval.json").read_text(), r.stdout + r.stderr)
         head = subprocess.run(["git", "show", "HEAD:artifacts/phase-approval.json"], cwd=d, capture_output=True, text=True).stdout
         self.assertIn('"phase":"2"', head, "the in-flight landing's index is committed whole")
 
     def test_the_live_gate_sees_no_footprint_from_the_kill_path(self):
         d = self._setup()
-        r = self._bash(self._script(d, 'fpa=$(mktemp); fpp=$(mktemp); gate_status_snapshot $fpa; '
-                                       'gate_footprint_diff $fpb $fpa $fpp; echo "FP=$(gate_footprint_json $fpp)"'))
+        fpb = self._killed_inside_the_gate(d)
+        r = self._py(d, "fpb = [tuple(x) for x in json.loads(sys.argv[1])]\n"
+                        "fpa = gate.gate_status_snapshot()\n"
+                        "print('FP=' + jsonio.dumps_c([p for _, p in gate.gate_footprint_diff(fpb, fpa)]))\n"
+                     .replace("sys.argv[1]", repr(json.dumps(fpb))))
         self.assertIn("FP=[]", r.stdout, r.stdout + r.stderr)
 
 
@@ -895,33 +900,37 @@ class ReviewRound11Minors(unittest.TestCase):
         self.assertEqual(len(self._g_fast(repo)), 4)
 
     # (4) every green path clears LAST_GATE_RED ------------------------------
-    def _gate_fns(self):
-        return "\n".join(H._extract_block(rf"^{name}\(\) \{{", r"^\}") + "\n}"
-                         for name in ("run_contracts_gate", "_clear_verify_failed", "verify_command_resolve", "run_verify_gate"))
-
-    def _last_gate_red_after(self, root, env_line):
-        script = (f'set -euo pipefail\nENGINE_DIR="{engine_dir_for(root)}"\nROOT_DIR="{root}"\nARTIFACTS_DIR="$ROOT_DIR/artifacts"\n'
-                  + self._gate_fns() + "\nLAST_GATE_RED=1\n" + env_line
-                  + "\nrun_verify_gate >/dev/null 2>&1 || true\necho \"LGR=$LAST_GATE_RED\"\n")
-        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
-        return r.stdout.strip() + r.stderr
+    # C1 stage 3: the ported gate.run_verify_gate, driven in a fresh python.
+    def _last_gate_red_after(self, root, env, invoker="loop"):
+        import sys
+        code = (_CORE_PRE + "S.LAST_GATE_RED = 1\nS.VERIFY_INVOKER = %r\n" % invoker
+                + "gate.run_verify_gate()\nprint('LGR=%d' % S.LAST_GATE_RED)\n")
+        e = {k: v for k, v in os.environ.items() if k not in ("VERIFY_SKIP", "PHASEKIT_VERIFY_CMD")}
+        e.update(env, PK_ENGINE_DIR=str(engine_dir_for(root)))
+        r = subprocess.run([sys.executable, "-B", "-c", code], cwd=root, env=e, capture_output=True, text=True, timeout=60)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("LGR=")]
+        return lines[-1] if lines else r.stdout + r.stderr
 
     def test_a_green_early_return_clears_the_last_gates_red(self):
         import tempfile
         root = tempfile.mkdtemp(prefix="pk-lgr-")
         self.addCleanup(shutil.rmtree, root, True)
         (Path(root) / "artifacts").mkdir()
-        self.assertEqual(self._last_gate_red_after(root, "VERIFY_SKIP=1"), "LGR=0")
-        self.assertEqual(self._last_gate_red_after(root, ""), "LGR=0", "no gate configured is green")
-        self.assertEqual(self._last_gate_red_after(root, "VERIFY_SKIP=1; VERIFY_INVOKER=model"), "LGR=1",
+        self.assertEqual(self._last_gate_red_after(root, {"VERIFY_SKIP": "1"}), "LGR=0")
+        self.assertEqual(self._last_gate_red_after(root, {}), "LGR=0", "no gate configured is green")
+        self.assertEqual(self._last_gate_red_after(root, {"VERIFY_SKIP": "1"}, invoker="model"), "LGR=1",
                          "a model's own verify never speaks for the loop's gate")
 
     def test_every_green_return_of_the_gate_runs_through_the_clear(self):
-        fn = H._extract_block(r"^run_verify_gate\(\) \{", r"^\}").splitlines()
-        returns = [i for i, ln in enumerate(fn) if ln.strip() == "return 0"]
+        import inspect
+        import sys
+        sys.path.insert(0, str(REPO_ROOT))
+        from phasekit_core import gate
+        fn = inspect.getsource(gate.run_verify_gate).splitlines()
+        returns = [i for i, ln in enumerate(fn) if ln.strip() == "return True"]
         self.assertTrue(returns)
         for i in returns:
-            self.assertTrue(any("_clear_verify_failed" in ln for ln in fn[max(0, i - 4):i]), fn[i - 4:i + 1])
+            self.assertTrue(any("_clear_verify_failed()" in ln for ln in fn[max(0, i - 4):i]), fn[i - 4:i + 1])
 
 
 if __name__ == "__main__":

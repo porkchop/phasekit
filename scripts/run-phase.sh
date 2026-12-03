@@ -178,6 +178,12 @@ PIDFILE="$LOG_DIR/claude.pid"
 # The model's own tool calls (a project test that runs a phasekit fixture)
 # must never inherit the engine's pointer at this tree.
 export -n PHASEKIT_PROJECT_DIR 2>/dev/null || true
+# C1 stage 3 (design 5, the push backstop): the push credentials stay with the
+# LOOP (scripts/run-until-done.sh's auto_push_if_enabled pushes after its own
+# commit) and never reach `claude` — every turn, the verdict re-ask and the
+# guard probe start it from here, so this is the one place they leave. The
+# model's shell cannot push whatever the command guard reads.
+unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
 GUARD_REFUSED_RC=7
 
 # Rewrite `docs/<NAME>.md` to the engine's copy for every engine doc this
@@ -226,7 +232,7 @@ ENGINE_EOF
 guard_probe() {
   local probe token got=""
   if [[ ! -f "$PLUGIN_DIR/hooks/hooks.json" || ! -f "$PLUGIN_DIR/.claude-plugin/plugin.json" ]]; then
-    echo "phasekit: REFUSING the turn — the engine's plugin is missing at $PLUGIN_DIR (hooks.json / plugin.json), so this session would run without its command guard and stop hook" >&2
+    echo "phasekit: REFUSING the turn — the engine's plugin is missing at $PLUGIN_DIR (hooks.json / plugin.json), so this session would run without its command guard" >&2
     return 1
   fi
   probe="$LOG_DIR/.guard-probe.$$"
@@ -242,15 +248,17 @@ guard_probe() {
   if [[ "$got" == "$token ok" ]]; then
     return 0
   fi
-  echo "phasekit: REFUSING the turn — the guard self-check failed (${got:-the guard-probe hook of the plugin never ran, so the plugin did not load}). A pinned run never starts a model turn without its command guard and stop hook (plugin: $PLUGIN_DIR)." >&2
+  echo "phasekit: REFUSING the turn — the guard self-check failed (${got:-the guard-probe hook of the plugin never ran, so the plugin did not load}). A pinned run never starts a model turn without its command guard (plugin: $PLUGIN_DIR)." >&2
   return 1
 }
 
 # v0.29.0 (audit A3): the probe proves a PLUGIN + CLI pair; the pair does not
 # change between the turns of a run, so one green probe per pair is enough.
 # Its key — the plugin dir, the stat of hooks.json, of the dispatcher
-# run-hook.sh, of plugin.json and of every hook script it wires, and of the
-# `claude` binary — is kept in artifacts/logs; a turn
+# run-hook.sh, of plugin.json and of the hooks module it runs (C1 stage 3:
+# phasekit_core/hooks.py through the plugin's link; the per-hook scripts are
+# a vendored project's wiring now), and of the `claude` binary — is kept in
+# artifacts/logs; a turn
 # whose key matches skips the throwaway CLI start (seconds per turn, ~1/3 of
 # the loop's own overhead on a short turn). Any change to the pair, a failed
 # probe, or PHASEKIT_GUARD_PROBE_EVERY_TURN=1 probes again. The marker is
@@ -262,7 +270,7 @@ guard_probe_key() {
   printf '%s|%s|%s' "$PLUGIN_DIR" \
     "$(stat -L -c '%Y:%s' "$PLUGIN_DIR/hooks/hooks.json" "$PLUGIN_DIR/hooks/run-hook.sh" \
         "$PLUGIN_DIR/.claude-plugin/plugin.json" "$bin" 2>/dev/null | tr '\n' ',')" \
-    "$(for h in deny-dangerous-commands require-verdict wrapup-nudge; do stat -L -c '%Y:%s' "$PLUGIN_DIR/hooks/scripts/$h.sh" 2>/dev/null || echo missing; done | tr '\n' ',')"
+    "$(stat -L -c '%Y:%s' "$PLUGIN_DIR/phasekit_core/hooks.py" 2>/dev/null || echo missing)"
 }
 guard_probe_once() {
   local key have=""
@@ -392,12 +400,70 @@ far. Then do what the prompt below asks.
 
 '
 
+# C1 (design §4.1): the operating rules ride as a system-prompt FILE
+# (--append-system-prompt-file), written once and rewritten only when its
+# bytes change, so every turn of a run hands the CLI the same file — the
+# cache's byte-stable prefix (was --append-system-prompt "<string>",
+# v0.29.0). Kept under the loop's logs (never committed).
+SYSTEM_RULES_FILE="$LOG_DIR/.system-rules.md"
+write_system_rules_file() {
+  local have=""
+  [[ -n "$SYSTEM_RULES" ]] || return 0
+  if [[ -f "$SYSTEM_RULES_FILE" ]]; then have="$(cat "$SYSTEM_RULES_FILE" 2>/dev/null || true)"; fi
+  if [[ "$have" != "$SYSTEM_RULES" ]]; then
+    printf '%s\n' "$SYSTEM_RULES" > "$SYSTEM_RULES_FILE.tmp.$$" && mv -f "$SYSTEM_RULES_FILE.tmp.$$" "$SYSTEM_RULES_FILE" || {
+      rm -f "$SYSTEM_RULES_FILE.tmp.$$" 2>/dev/null || true
+      echo "phasekit: REFUSING the turn — the operating rules could not be written to $SYSTEM_RULES_FILE" >&2
+      exit 1
+    }
+  fi
+}
+
+# C1 (design §4.2): the verdict as structured output. The loop names the
+# schema (PHASEKIT_VERDICT_SCHEMA, the engine's phasekit_core/verdict-schema.json)
+# and where the turn's structured output goes (PHASEKIT_VERDICT_OUT, under
+# artifacts/logs). An unreadable schema refuses the turn — never a turn that
+# silently asks for no verdict. Unset (a direct run, a test stub): no schema.
+VERDICT_SCHEMA_JSON=""
+if [[ -n "${PHASEKIT_VERDICT_SCHEMA:-}" ]]; then
+  VERDICT_SCHEMA_JSON="$(jq -c . "$PHASEKIT_VERDICT_SCHEMA" 2>/dev/null)" || VERDICT_SCHEMA_JSON=""
+  if [[ -z "$VERDICT_SCHEMA_JSON" ]]; then
+    echo "phasekit: REFUSING the turn — the verdict schema $PHASEKIT_VERDICT_SCHEMA is missing or not JSON (PHASEKIT_VERDICT_SCHEMA)" >&2
+    exit 1
+  fi
+  CLAUDE_FLAGS+=(--json-schema "$VERDICT_SCHEMA_JSON")
+fi
+
+# The turn's structured output (the `result` event's structured_output), or
+# nothing. A CLI that does not know one of the C1 flags fails LOUDLY: exit 1
+# with the reason, never a turn that ran without them.
+capture_verdict_output() {
+  local v=""
+  [[ -n "${PHASEKIT_VERDICT_OUT:-}" ]] || return 0
+  rm -f "$PHASEKIT_VERDICT_OUT" 2>/dev/null || true
+  v="$(grep -F '"type":"result"' "$RAW_LOG" 2>/dev/null | tail -n 1 | jq -c '.structured_output // empty' 2>/dev/null)" || v=""
+  if [[ -n "$v" ]]; then
+    printf '%s\n' "$v" > "$PHASEKIT_VERDICT_OUT" 2>/dev/null || true
+  fi
+  return 0
+}
+cli_lacks_c1_flag() {
+  local f
+  for f in --json-schema --append-system-prompt-file; do
+    if grep -qF "unknown option '$f'" "$RAW_LOG" 2>/dev/null; then
+      echo "phasekit: the claude CLI ($(claude --version 2>/dev/null | head -n 1)) does not accept $f — phasekit C1 asks every turn for its verdict as structured output; install a CLI that has it (2.1.319 does)." >&2
+      return 0
+    fi
+  done
+  return 1
+}
+
 # One claude invocation. $1 = tee mode ("" or -a), the rest = extra flags.
 # v0.29.0: the operating rules ride as the system prompt (see SYSTEM_RULES).
 run_claude() {
   local tee_mode="$1"; shift
   local -a rules=()
-  if [[ -n "$SYSTEM_RULES" ]]; then rules=(--append-system-prompt "$SYSTEM_RULES"); fi
+  if [[ -n "$SYSTEM_RULES" ]]; then rules=(--append-system-prompt-file "$SYSTEM_RULES_FILE"); fi
   ( echo "$BASHPID ${PHASEKIT_ITER:-manual}" > "$PIDFILE"
     exec claude "${CLAUDE_FLAGS[@]}" "${rules[@]}" "$@" -p "$PROMPT_CONTENT" ) 2>&1 \
     | tee $tee_mode "$RAW_LOG" \
@@ -431,6 +497,8 @@ if [[ "$PINNED" == 1 ]]; then
   fi
 fi
 
+write_system_rules_file
+
 rc=0
 # This turn's start, for "a yield since this turn began" (resume_not_honoured).
 TURN_MARK="$LOG_DIR/.turn-start.$$"
@@ -456,6 +524,10 @@ if [[ "$CLAUDE_MODE" == "continue" ]]; then
 else
   start_new_session "" || rc=$?
 fi
+if [[ "$rc" -ne 0 ]] && cli_lacks_c1_flag; then
+  exit 1
+fi
+capture_verdict_output
 # The id the CLI actually ran under wins (a CLI whose resume forks, a
 # --session-id it did not take). A side turn records nothing.
 if [[ "$SIDE_TURN" != 1 ]]; then

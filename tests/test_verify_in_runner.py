@@ -40,7 +40,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import _suite_tmp  # noqa: F401  (every test under its own TMPDIR; tests/_suite_tmp.py)
-from _layout import PINNED
+from _layout import PINNED, copy_engine_files
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = REPO_ROOT / "scripts" / "phasekit.sh"
@@ -144,11 +144,9 @@ class Fixture(unittest.TestCase):
             (self.project / ".phasekit-version").write_text(PIN_TAG + "\n")
             (self.project / "scripts").mkdir()
             self.engine = self.store / PIN_TAG
-            for rel in ("scripts/run-until-done.sh", "contracts/interface.json",
-                        "bin/phasekit", "scripts/phasekit.sh"):
-                dest = self.engine / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(REPO_ROOT / rel, dest)
+            # C1: copy_engine_files carries the package beside the loop's shim
+            copy_engine_files(self.engine, ("scripts/run-until-done.sh", "contracts/interface.json",
+                                            "bin/phasekit", "scripts/phasekit.sh"), copy=shutil.copy)
             (self.engine / ".engine-version").write_text(PIN_TAG + "\n")
         else:
             subprocess.run([sys.executable, str(ENRICH), str(self.project)],
@@ -303,8 +301,10 @@ class OneComposer(Fixture):
         self.assertIn("__pk_cmd='bash scripts/phasekit-verify.sh --fast'\n", b[-1])
 
     def test_every_gate_path_goes_through_the_harness(self):
-        src = ENRICH.read_text()
+        # C1: the harness is phasekit_core/runner.py; the installer composes no docker run
+        src = (REPO_ROOT / "phasekit_core" / "runner.py").read_text()
         self.assertEqual(src.count('"docker", "run"'), 1, "runner_argv is the one composer")
+        self.assertNotIn('"docker", "run"', ENRICH.read_text())
         body = src[src.index("def run_upgrade_gate("):src.index("def run_project_gate(")]
         self.assertIn("return run_project_gate(", body)
         pin = PIN_TOOL.read_text()
@@ -435,7 +435,13 @@ class TheFastTierIsMeasuredOnACompletedTree(Fixture):
                            cwd=str(self.project), capture_output=True, text=True,
                            env=self.env())
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("FULL tier", r.stderr)
+        if PINNED:
+            self.assertIn("FULL tier", r.stderr)
+        else:
+            # C1 (D-C1-2): an installed vendored project is no longer a run
+            # target — its loop (and its `verify` re-entry) refuses first, still
+            # exit 2 and still no gate run (test_engine_outside.VendoredRunTargetRetired)
+            self.assertIn("`phasekit migrate --pin <tag>`", r.stderr)
         self.assertEqual(self.runs(), [])
 
     def test_a_one_shot_command_takes_no_tier(self):
